@@ -9,8 +9,12 @@ rm -rf "$BUILD_DIR"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 
+mkdir -p "$BUILD_DIR/tmp" "$BUILD_DIR/ModuleCache"
+export TMPDIR="$PWD/$BUILD_DIR/tmp"
+
 swiftc \
     -O \
+    -module-cache-path "$BUILD_DIR/ModuleCache" \
     -import-objc-header Sources/MultitouchBridge.h \
     -F /System/Library/PrivateFrameworks -framework MultitouchSupport \
     -framework Cocoa -framework CoreAudio \

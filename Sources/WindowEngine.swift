@@ -37,12 +37,18 @@ private let _slpsPostEventRecordTo: SLPSPostEventRecordToFunc? = {
     return unsafeBitCast(validSym, to: SLPSPostEventRecordToFunc.self)
 }()
 
-private func axAttr<T>(_ el: AXUIElement, _ key: CFString) -> T? {
+@_silgen_name("AXUIElementSetMessagingTimeout")
+@discardableResult
+func AXUIElementSetMessagingTimeout(_ element: AXUIElement, _ timeoutInSeconds: Float) -> AXError
+
+private func axAttr<T>(_ el: AXUIElement, _ key: CFString, timeout: Float = 0.05) -> T? {
+    AXUIElementSetMessagingTimeout(el, timeout)
     var val: AnyObject?
     return AXUIElementCopyAttributeValue(el, key, &val) == .success ? (val as? T) : nil
 }
 
-private func axSize(_ el: AXUIElement) -> CGSize? {
+private func axSize(_ el: AXUIElement, timeout: Float = 0.05) -> CGSize? {
+    AXUIElementSetMessagingTimeout(el, timeout)
     var val: AnyObject?
     guard AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &val) == .success,
           let v = val, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
@@ -133,9 +139,11 @@ final class WindowEngine {
         guard let app = NSWorkspace.shared.frontmostApplication,
               app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
-        let win: AXUIElement? = axAttr(appEl, kAXFocusedWindowAttribute as CFString) ?? axAttr(appEl, kAXMainWindowAttribute as CFString)
+        AXUIElementSetMessagingTimeout(appEl, 0.05)
+        let win: AXUIElement? = axAttr(appEl, kAXFocusedWindowAttribute as CFString, timeout: 0.05) ?? axAttr(appEl, kAXMainWindowAttribute as CFString, timeout: 0.05)
         var wid: CGWindowID = kCGNullWindowID
         if let w = win {
+            AXUIElementSetMessagingTimeout(w, 0.05)
             var val: CGWindowID = 0
             if _AXUIElementGetWindow(w, &val) == .success && val > 0 { wid = val }
         }
@@ -192,7 +200,7 @@ final class WindowEngine {
         _ = _slpsPostEventRecordTo?(&psn, eventBytes)
     }
 
-    func findAXUIElements(pid: pid_t, targetWids: Set<CGWindowID>, maxScan: UInt64 = 800) -> [CGWindowID: AXUIElement] {
+    func findAXUIElements(pid: pid_t, targetWids: Set<CGWindowID>, maxScan: UInt64 = 80) -> [CGWindowID: AXUIElement] {
         guard !targetWids.isEmpty, let token = CFDataCreateMutable(kCFAllocatorDefault, 20) else { return [:] }
         CFDataSetLength(token, 20)
         guard let bytes = CFDataGetMutableBytePtr(token) else { return [:] }
@@ -202,14 +210,22 @@ final class WindowEngine {
 
         var remaining = targetWids
         var result: [CGWindowID: AXUIElement] = [:]
+        var consecutiveMisses = 0
 
         for id in 0..<maxScan {
             var idField = id
             memcpy(bytes + 12, &idField, 8)
-            if let unmanaged = _AXUIElementCreateWithRemoteToken(token) {
-                let el = unmanaged.takeRetainedValue()
-                var candidateWid: CGWindowID = 0
-                if _AXUIElementGetWindow(el, &candidateWid) == .success && remaining.contains(candidateWid) {
+            guard let unmanaged = _AXUIElementCreateWithRemoteToken(token) else {
+                consecutiveMisses += 1
+                if consecutiveMisses > 15 { break }
+                continue
+            }
+            let el = unmanaged.takeRetainedValue()
+            AXUIElementSetMessagingTimeout(el, 0.02)
+            var candidateWid: CGWindowID = 0
+            if _AXUIElementGetWindow(el, &candidateWid) == .success {
+                consecutiveMisses = 0
+                if remaining.contains(candidateWid) {
                     var roleVal: AnyObject?
                     if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleVal) == .success,
                        let role = roleVal as? String, role == (kAXWindowRole as String) {
@@ -218,6 +234,9 @@ final class WindowEngine {
                         if remaining.isEmpty { break }
                     }
                 }
+            } else {
+                consecutiveMisses += 1
+                if consecutiveMisses > 15 { break }
             }
         }
         return result
@@ -241,12 +260,22 @@ final class WindowEngine {
             }
         }
 
-        // 2. Any accessory/helper applications that own layer 0 windows across all spaces (e.g. Steam Helper, Teams Helper)
+        // 2. Any accessory/helper applications that own layer 0 windows across all spaces (e.g. Steam Helper, Teams Helper, games/wine)
         for info in allLayer0 {
             if let pid = (info[kCGWindowOwnerPID as String] as? Int).map({ pid_t($0) }), pid > 0, !seenPids.contains(pid) {
                 if let app = NSRunningApplication(processIdentifier: pid) {
                     if let bid = app.bundleIdentifier, WindowEngine.excludedBundleIDs.contains(bid) || bid == Bundle.main.bundleIdentifier { continue }
+                    var isCandidate = false
                     if let bid = app.bundleIdentifier, (bid.hasSuffix(".helper") || (app.localizedName?.hasSuffix(" Helper") == true)) {
+                        isCandidate = true
+                    } else if let b = info[kCGWindowBounds as String] as? [String: Any] {
+                        let w = b["Width"] as? Double ?? 0
+                        let h = b["Height"] as? Double ?? 0
+                        if w >= 200 && h >= 200 {
+                            isCandidate = true
+                        }
+                    }
+                    if isCandidate {
                         seenPids.insert(pid)
                         targetApps.append(app)
                     }
@@ -260,7 +289,8 @@ final class WindowEngine {
         // Step 1: Discover windows on the current space via standard kAXWindows
         for app in targetApps {
             let appEl = AXUIElementCreateApplication(app.processIdentifier)
-            let axList: [AXUIElement] = axAttr(appEl, kAXWindowsAttribute as CFString) ?? []
+            AXUIElementSetMessagingTimeout(appEl, 0.05)
+            let axList: [AXUIElement] = axAttr(appEl, kAXWindowsAttribute as CFString, timeout: 0.05) ?? []
             for axWin in axList {
                 guard let item = makeWindowItem(for: axWin, wid: nil, app: app, layer0: layer0, allLayer0: allLayer0) else { continue }
                 discovered.append(item)
@@ -292,7 +322,7 @@ final class WindowEngine {
         for (pid, tuple) in missingByPid {
             let foundAx = findAXUIElements(pid: pid, targetWids: tuple.wids)
             for wid in tuple.wids {
-                guard let axWin = foundAx[wid] else { continue }
+                let axWin = foundAx[wid]
                 guard let item = makeWindowItem(for: axWin, wid: wid, app: tuple.app, layer0: layer0, allLayer0: allLayer0) else { continue }
                 discovered.append(item)
                 byWid[wid] = item
@@ -307,9 +337,11 @@ final class WindowEngine {
         // Identify current frontmost window and put at position 0 in MRU list
         if let frontApp = NSWorkspace.shared.frontmostApplication, frontApp.bundleIdentifier != Bundle.main.bundleIdentifier {
             let appEl = AXUIElementCreateApplication(frontApp.processIdentifier)
-            let win: AXUIElement? = axAttr(appEl, kAXFocusedWindowAttribute as CFString) ?? axAttr(appEl, kAXMainWindowAttribute as CFString)
+            AXUIElementSetMessagingTimeout(appEl, 0.05)
+            let win: AXUIElement? = axAttr(appEl, kAXFocusedWindowAttribute as CFString, timeout: 0.05) ?? axAttr(appEl, kAXMainWindowAttribute as CFString, timeout: 0.05)
             var frontWid: CGWindowID = kCGNullWindowID
             if let w = win {
+                AXUIElementSetMessagingTimeout(w, 0.05)
                 var val: CGWindowID = 0
                 if _AXUIElementGetWindow(w, &val) == .success && val > 0 { frontWid = val }
             }
@@ -391,6 +423,7 @@ final class WindowEngine {
             var axFS = false
             var subrole = ""
             if let ax = item.axWindow {
+                AXUIElementSetMessagingTimeout(ax, 0.03)
                 var fsVal: AnyObject?
                 if AXUIElementCopyAttributeValue(ax, "AXFullScreen" as CFString, &fsVal) == .success, let b = fsVal as? Bool {
                     axFS = b
@@ -412,6 +445,13 @@ final class WindowEngine {
 
             let app = meta.item.app
             let isBrowser = isBrowserApp(app)
+
+            // Fast exit: if this app only has one window in total, it cannot be paired with another window
+            let appWindowsCount = metas.reduce(0) { $1.item.app.processIdentifier == app.processIdentifier ? $0 + 1 : $0 }
+            if appWindowsCount < 2 {
+                result.append(meta.item)
+                continue
+            }
 
             if meta.isFS {
                 // Fullscreen window: check if it's a browser video or dialog overlay pairing with a desktop tab window
@@ -516,18 +556,28 @@ final class WindowEngine {
 
     private func makeWindowItem(for axWindow: AXUIElement?, wid: CGWindowID? = nil, app: NSRunningApplication, layer0: [[String: Any]], allLayer0: [[String: Any]]) -> WindowItem? {
         if let axWin = axWindow {
-            let role: String = axAttr(axWin, kAXRoleAttribute as CFString) ?? ""
+            AXUIElementSetMessagingTimeout(axWin, 0.03)
+            let role: String = axAttr(axWin, kAXRoleAttribute as CFString, timeout: 0.03) ?? ""
             if !role.isEmpty && role != (kAXWindowRole as String) { return nil }
 
-            let subrole: String = axAttr(axWin, kAXSubroleAttribute as CFString) ?? ""
+            let subrole: String = axAttr(axWin, kAXSubroleAttribute as CFString, timeout: 0.03) ?? ""
             if subrole == "AXDesktopWindow" || subrole == "AXSystemDialog" { return nil }
         }
 
-        let size: CGSize? = axWindow != nil ? axSize(axWindow!) : nil
+        var size: CGSize? = nil
+        if let axWin = axWindow {
+            size = axSize(axWin, timeout: 0.03)
+        } else if let w = wid, let info = allLayer0.first(where: { ($0[kCGWindowNumber as String] as? Int).map(CGWindowID.init) == w }),
+                  let b = info[kCGWindowBounds as String] as? [String: Any] {
+            let bw = b["Width"] as? Double ?? 0
+            let bh = b["Height"] as? Double ?? 0
+            size = CGSize(width: bw, height: bh)
+        }
         if let s = size, (s.width < 50 || s.height < 50) { return nil }
 
         var isMinimized = false
         if let axWin = axWindow {
+            AXUIElementSetMessagingTimeout(axWin, 0.03)
             var minVal: AnyObject?
             isMinimized = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minVal) == .success) && ((minVal as? Bool) == true)
         }

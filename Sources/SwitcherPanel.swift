@@ -104,7 +104,7 @@ final class SwitcherPanel: NSPanel {
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
-        level = .screenSaver
+        level = NSWindow.Level(max(NSWindow.Level.screenSaver.rawValue, Int(CGShieldingWindowLevel()) + 1))
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         isOpaque = false
@@ -137,7 +137,10 @@ final class SwitcherPanel: NSPanel {
     @discardableResult
     func show(initialDirection: Int = 1) -> Bool {
         let wins = WindowEngine.shared.windows()
-        guard !wins.isEmpty else { return false }
+        guard !wins.isEmpty else {
+            dismiss()
+            return false
+        }
         windows = wins
         selectedIndex = initialDirection > 0 ? (wins.count > 1 ? 1 : 0) : max(0, wins.count - 1)
         initialMousePos = NSEvent.mouseLocation
@@ -145,6 +148,7 @@ final class SwitcherPanel: NSPanel {
         mouseActivated = false
         render()
         orderFrontRegardless()
+        KeyInterceptor.shared.notifyPanelShown()
         return true
     }
 
@@ -259,6 +263,7 @@ final class SwitcherPanel: NSPanel {
     }
 
     func dismiss() {
+        KeyInterceptor.shared.notifyPanelDismissed()
         GestureEngine.shared.resetSessionState()
         orderOut(nil)
         cardViews.removeAll()
@@ -326,9 +331,11 @@ final class SwitcherPanel: NSPanel {
 
     private func closeWindow(_ item: WindowItem) {
         guard let win = item.axWindow else { return }
+        AXUIElementSetMessagingTimeout(win, 0.03)
         var btn: AnyObject?
         // 1. Try standard close button
         if AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &btn) == .success, let b = btn {
+            AXUIElementSetMessagingTimeout(b as! AXUIElement, 0.03)
             AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString)
             return
         }
@@ -349,6 +356,7 @@ final class SwitcherPanel: NSPanel {
 
         // 2. Unminimize window if minimized
         if let win = item.axWindow {
+            AXUIElementSetMessagingTimeout(win, 0.03)
             var minVal: AnyObject?
             if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minVal) == .success, (minVal as? Bool) == true {
                 AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
@@ -364,6 +372,7 @@ final class SwitcherPanel: NSPanel {
 
         // 5. Accessibility frontmost, main, and raise
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.03)
         AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
 
         var targetAx = item.axWindow
@@ -372,6 +381,7 @@ final class SwitcherPanel: NSPanel {
             if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &axWinsVal) == .success,
                let axWins = axWinsVal as? [AXUIElement] {
                 for candidate in axWins {
+                    AXUIElementSetMessagingTimeout(candidate, 0.03)
                     var cWid: CGWindowID = 0
                     if _AXUIElementGetWindow(candidate, &cWid) == .success && cWid == item.cgWindowID {
                         targetAx = candidate
@@ -380,12 +390,13 @@ final class SwitcherPanel: NSPanel {
                 }
             }
             if targetAx == nil {
-                let found = WindowEngine.shared.findAXUIElements(pid: app.processIdentifier, targetWids: [item.cgWindowID])
+                let found = WindowEngine.shared.findAXUIElements(pid: app.processIdentifier, targetWids: [item.cgWindowID], maxScan: 40)
                 targetAx = found[item.cgWindowID]
             }
         }
 
         if let win = targetAx {
+            AXUIElementSetMessagingTimeout(win, 0.03)
             AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
             AXUIElementPerformAction(win, kAXRaiseAction as CFString)
         }
