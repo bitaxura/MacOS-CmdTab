@@ -179,7 +179,7 @@ final class GestureEngine {
         if touchingThree || recentThreeFinger || recentGestureEnd {
             return true
         }
-        if switcherActive || SwitcherPanel.shared.isVisible {
+        if switcherActive || KeyInterceptor.shared.isPanelActive {   // lock-protected; this runs on the event-tap thread
             return true
         }
         return false
@@ -245,7 +245,9 @@ final class GestureEngine {
         let validCount = Int32(validTouches.count)
         validFingerCount = validCount
 
+        var shouldWarmCache = false
         if validCount >= 3 {
+            if !isThreeFingerActive { shouldWarmCache = true }
             lastThreeFingerTimestamp = now
             isThreeFingerActive = true
         } else if validCount == 0 {
@@ -263,6 +265,8 @@ final class GestureEngine {
         }
         let shouldDispatchFrame = (validCount >= 3) || (validCount == 0 && (wasTracking || switcherActive)) || (validCount > 0 && (wasTracking || switcherActive))
         lock.unlock()
+
+        if shouldWarmCache { WindowEngine.shared.requestRefresh(minInterval: 1.0) }  // refresh in background while fingers travel
 
         guard shouldDispatchFrame else { return }
 

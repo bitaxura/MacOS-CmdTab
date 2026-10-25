@@ -83,6 +83,7 @@ final class KeyInterceptor {
                     SwitcherPanel.shared.commit()
                 }
             }
+            if cmd && !commandDown { WindowEngine.shared.requestRefresh(minInterval: 1.0) }  // warm the cache before Tab
             commandDown = cmd
 
         case .keyDown:

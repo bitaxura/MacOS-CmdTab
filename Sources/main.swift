@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard checkAccessibilityPermission() else { return }
 
         _ = SwitcherPanel.shared
+        WindowEngine.shared.requestRefresh()
         GestureEngine.shared.start()
         KeyInterceptor.shared.start()
 

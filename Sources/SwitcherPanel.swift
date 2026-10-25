@@ -1,9 +1,6 @@
 import AppKit
 import ApplicationServices
 
-@_silgen_name("_AXUIElementGetWindow")
-private func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutablePointer<CGWindowID>) -> AXError
-
 private func makeLabel(size: CGFloat, weight: NSFont.Weight, color: NSColor, lines: Int = 1) -> NSTextField {
     let lbl = NSTextField(labelWithString: "")
     lbl.font = .systemFont(ofSize: size, weight: weight)
@@ -96,6 +93,9 @@ final class SwitcherPanel: NSPanel {
     private var initialMousePos: NSPoint = .zero
     private var lastHandledMousePos: NSPoint = .zero
     private var mouseActivated: Bool = false
+    private var closedWids = Set<CGWindowID>()
+    private var quitPids = Set<pid_t>()
+    private var activationToken = 0
 
     private let visualEffectView = NSVisualEffectView()
     private let scrollView = NSScrollView()
@@ -128,6 +128,8 @@ final class SwitcherPanel: NSPanel {
 
         visualEffectView.addSubview(scrollView)
         contentView = visualEffectView
+
+        WindowEngine.shared.onChange = { [weak self] items in self?.applyLiveUpdate(items) }
     }
 
     var selectedItem: WindowItem? {
@@ -149,6 +151,7 @@ final class SwitcherPanel: NSPanel {
         render()
         orderFrontRegardless()
         KeyInterceptor.shared.notifyPanelShown()
+        WindowEngine.shared.requestRefresh()   // cache shows instantly; fresh data merges in when ready
         return true
     }
 
@@ -235,11 +238,15 @@ final class SwitcherPanel: NSPanel {
         guard let item = selectedItem else { return }
         WindowEngine.shared.removeWindow(item)
         closeWindow(item)
+        if item.cgWindowID != kCGNullWindowID { closedWids.insert(item.cgWindowID) }
+        WindowEngine.shared.requestRefresh(after: 0.4)
         removeCurrent(where: { $0 == item })
     }
 
     func quitSelectedApp() {
         guard let item = selectedItem else { return }
+        quitPids.insert(item.app.processIdentifier)
+        if let p = item.parentApp { quitPids.insert(p.processIdentifier) }
         item.app.terminate()
         item.parentApp?.terminate()
         removeCurrent(where: { $0.app.processIdentifier == item.app.processIdentifier || ($0.parentApp != nil && $0.parentApp?.processIdentifier == item.parentApp?.processIdentifier) })
@@ -269,6 +276,8 @@ final class SwitcherPanel: NSPanel {
         cardViews.removeAll()
         cardsContainer.subviews.forEach { $0.removeFromSuperview() }
         windows.removeAll()
+        closedWids.removeAll()
+        quitPids.removeAll()
         mouseActivated = false
         initialMousePos = .zero
         lastHandledMousePos = .zero
@@ -329,17 +338,46 @@ final class SwitcherPanel: NSPanel {
         }
     }
 
+    // MARK: - Live updates from the background scan
+
+    private func isSuppressed(_ item: WindowItem) -> Bool {
+        (item.cgWindowID != kCGNullWindowID && closedWids.contains(item.cgWindowID))
+            || quitPids.contains(item.app.processIdentifier)
+            || (item.parentApp.map { quitPids.contains($0.processIdentifier) } ?? false)
+    }
+
+    /// The panel opens instantly from the cache; when the fresh scan lands, fold it in without
+    /// reordering what the user is already looking at and keep the selection on the same window.
+    func applyLiveUpdate(_ fresh: [WindowItem]) {
+        guard isVisible, !fresh.isEmpty else { return }
+        let selected = selectedItem
+        var merged = windows.compactMap { old in fresh.first(where: { $0 == old }) }
+        for f in fresh where !isSuppressed(f) && !merged.contains(where: { $0 == f }) { merged.append(f) }
+        guard !merged.isEmpty else { return }
+
+        let unchanged = merged.count == windows.count && zip(merged, windows).allSatisfy {
+            $0.cgWindowID == $1.cgWindowID && $0.title == $1.title && $0.subtitle == $1.subtitle
+        }
+        guard !unchanged else { return }
+
+        windows = merged
+        selectedIndex = selected.flatMap { s in merged.firstIndex(where: { $0 == s }) } ?? min(selectedIndex, merged.count - 1)
+        render()
+    }
+
+    // MARK: - Close / activate
+
     private func closeWindow(_ item: WindowItem) {
         guard let win = item.axWindow else { return }
-        AXUIElementSetMessagingTimeout(win, 0.03)
+        AXUIElementSetMessagingTimeout(win, 0.25)
         var btn: AnyObject?
-        // 1. Try standard close button
+        // 1. Standard close button
         if AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &btn) == .success, let b = btn {
-            AXUIElementSetMessagingTimeout(b as! AXUIElement, 0.03)
+            AXUIElementSetMessagingTimeout(b as! AXUIElement, 0.25)
             AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString)
             return
         }
-        // 2. Try perform close / cancel action directly on window
+        // 2. Close / cancel action directly on the window
         if AXUIElementPerformAction(win, "AXClose" as CFString) != .success {
             AXUIElementPerformAction(win, "AXCancel" as CFString)
         }
@@ -347,84 +385,50 @@ final class SwitcherPanel: NSPanel {
 
     private func activateWindow(_ item: WindowItem) {
         WindowEngine.shared.promoteToMRUFront(item)
-        let app = item.app
+        activationToken &+= 1
+        let token = activationToken
 
-        // 1. Unhide application if hidden (Cmd+H)
-        if app.isHidden {
-            app.unhide()
-        }
+        if item.app.isHidden { item.app.unhide() }
 
-        // 2. Unminimize window if minimized
         if let win = item.axWindow {
-            AXUIElementSetMessagingTimeout(win, 0.03)
+            AXUIElementSetMessagingTimeout(win, 0.25)
             var minVal: AnyObject?
             if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minVal) == .success, (minVal as? Bool) == true {
                 AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                AXUIElementPerformAction(win, "AXPress" as CFString)
             }
         }
 
-        // 3. Switch spaces & make key window via WindowServer
-        WindowEngine.shared.activateWindowServer(pid: app.processIdentifier, wid: item.cgWindowID)
+        focus(item)
 
-        // 4. Force activate application
+        // Space switches animate; re-assert focus as they land, but never after a newer activation.
+        for delay in [0.08, 0.25] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, self.activationToken == token else { return }
+                self.focus(item)
+            }
+        }
+        WindowEngine.shared.requestRefresh(after: 0.4)
+    }
+
+    private func focus(_ item: WindowItem) {
+        let app = item.app
+        WindowEngine.shared.activateWindowServer(pid: app.processIdentifier, wid: item.cgWindowID)
         forceActivateApp(app)
 
-        // 5. Accessibility frontmost, main, and raise
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appEl, 0.03)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
         AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
 
-        var targetAx = item.axWindow
-        if targetAx == nil && item.cgWindowID != kCGNullWindowID {
-            var axWinsVal: AnyObject?
-            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &axWinsVal) == .success,
-               let axWins = axWinsVal as? [AXUIElement] {
-                for candidate in axWins {
-                    AXUIElementSetMessagingTimeout(candidate, 0.03)
-                    var cWid: CGWindowID = 0
-                    if _AXUIElementGetWindow(candidate, &cWid) == .success && cWid == item.cgWindowID {
-                        targetAx = candidate
-                        break
-                    }
-                }
-            }
-            if targetAx == nil {
-                let found = WindowEngine.shared.findAXUIElements(pid: app.processIdentifier, targetWids: [item.cgWindowID], maxScan: 40)
-                targetAx = found[item.cgWindowID]
-            }
-        }
-
-        if let win = targetAx {
-            AXUIElementSetMessagingTimeout(win, 0.03)
+        if let win = item.axWindow {
+            AXUIElementSetMessagingTimeout(win, 0.25)
             AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
             AXUIElementPerformAction(win, kAXRaiseAction as CFString)
         }
 
-        // 6. Handle parent app if applicable (helper processes)
-        if let parentApp = item.parentApp {
-            if parentApp.isHidden { parentApp.unhide() }
-            WindowEngine.shared.activateWindowServer(pid: parentApp.processIdentifier, wid: item.cgWindowID)
-            forceActivateApp(parentApp)
-            let parentEl = AXUIElementCreateApplication(parentApp.processIdentifier)
-            AXUIElementSetAttributeValue(parentEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        }
-
-        // 7. Multi-frame focus reinforcement for cross-space transitions
-        // When macOS transitions between spaces or enters/exits fullscreen, the target window
-        // must be re-raised and confirmed key as the space animation lands.
-        let targetWid = item.cgWindowID
-        let targetPid = app.processIdentifier
-        let finalAx = targetAx
-        for delay in [0.06, 0.16, 0.28] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                WindowEngine.shared.activateWindowServer(pid: targetPid, wid: targetWid)
-                self?.forceActivateApp(app)
-                if let win = finalAx {
-                    AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
-                    AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-                }
-            }
+        if let parent = item.parentApp {
+            if parent.isHidden { parent.unhide() }
+            WindowEngine.shared.activateWindowServer(pid: parent.processIdentifier, wid: item.cgWindowID)
+            forceActivateApp(parent)
         }
     }
 

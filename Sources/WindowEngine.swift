@@ -2,6 +2,8 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 
+// MARK: - Private API bindings
+
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutablePointer<CGWindowID>) -> AXError
 
@@ -9,7 +11,7 @@ private func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutableP
 private func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>?
 
 @_silgen_name("GetProcessForPID")
-func GetProcessForPID(_ pid: pid_t, _ psn: UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
+private func GetProcessForPID(_ pid: pid_t, _ psn: UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
 
 @_silgen_name("CGSMainConnectionID")
 private func CGSMainConnectionID() -> Int32
@@ -37,24 +39,27 @@ private let _slpsPostEventRecordTo: SLPSPostEventRecordToFunc? = {
     return unsafeBitCast(validSym, to: SLPSPostEventRecordToFunc.self)
 }()
 
-@_silgen_name("AXUIElementSetMessagingTimeout")
-@discardableResult
-func AXUIElementSetMessagingTimeout(_ element: AXUIElement, _ timeoutInSeconds: Float) -> AXError
+// MARK: - AX helpers
 
-private func axAttr<T>(_ el: AXUIElement, _ key: CFString, timeout: Float = 0.05) -> T? {
-    AXUIElementSetMessagingTimeout(el, timeout)
+private func setTimeout(_ el: AXUIElement, _ seconds: Float) {
+    _ = AXUIElementSetMessagingTimeout(el, seconds)
+}
+
+private func axAttr<T>(_ el: AXUIElement, _ key: CFString, timeout: Float = 0.25) -> T? {
+    setTimeout(el, timeout)
     var val: AnyObject?
     return AXUIElementCopyAttributeValue(el, key, &val) == .success ? (val as? T) : nil
 }
 
-private func axSize(_ el: AXUIElement, timeout: Float = 0.05) -> CGSize? {
-    AXUIElementSetMessagingTimeout(el, timeout)
+private func axSize(_ el: AXUIElement) -> CGSize? {
     var val: AnyObject?
     guard AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &val) == .success,
           let v = val, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
     var size = CGSize.zero
     return AXValueGetValue(v as! AXValue, .cgSize, &size) ? size : nil
 }
+
+// MARK: - Model
 
 struct WindowItem: Equatable {
     let appName: String
@@ -70,16 +75,81 @@ struct WindowItem: Equatable {
         if lhs.cgWindowID != kCGNullWindowID && rhs.cgWindowID != kCGNullWindowID {
             return lhs.cgWindowID == rhs.cgWindowID
         }
-        if let lAx = lhs.axWindow, let rAx = rhs.axWindow {
-            return CFEqual(lAx, rAx)
-        }
+        if let l = lhs.axWindow, let r = rhs.axWindow { return CFEqual(l, r) }
         return lhs.app.processIdentifier == rhs.app.processIdentifier && lhs.title == rhs.title
     }
 }
 
+private struct CGWin {
+    let wid: CGWindowID
+    let pid: pid_t
+    let bounds: CGRect
+    let name: String
+}
+
+/// One consistent snapshot of what WindowServer knows, taken once per scan.
+private struct ScanContext {
+    let candidates: [CGWin]                 // layer-0, visible-alpha, sane-size windows, front-to-back
+    let byWid: [CGWindowID: CGWin]
+    let onScreen: Set<CGWindowID>           // on a currently visible Space
+    let onScreenPids: Set<pid_t>
+    let spaces: [CGWindowID: [Int]]         // Spaces each window belongs to ([] = ordered out / phantom)
+    let fsSpaces: Set<Int>                  // IDs of native full-screen Spaces
+    let displays: [CGRect]
+    let order: [CGWindowID: Int]
+
+    func inFullScreenSpace(_ wid: CGWindowID) -> Bool {
+        (spaces[wid] ?? []).contains { fsSpaces.contains($0) }
+    }
+
+    func coversDisplay(_ r: CGRect) -> Bool {
+        displays.contains { d in
+            let i = d.intersection(r)
+            return !i.isNull && i.width * i.height >= 0.9 * d.width * d.height
+        }
+    }
+}
+
+private struct AppInfo {
+    let name: String
+    let icon: NSImage?
+    let parent: NSRunningApplication?
+}
+
+// MARK: - Engine
+
+/// Window discovery runs on a background queue and publishes a cached list.
+/// `windows()` is a cheap read of that cache, so the switcher never blocks on Accessibility IPC.
 final class WindowEngine {
     static let shared = WindowEngine()
-    private var mruHistory: [WindowItem] = []
+
+    /// Called on the main thread when a background scan produced a different list.
+    var onChange: (([WindowItem]) -> Void)?
+
+    private let lock = NSLock()
+    private var cache: [WindowItem] = []
+    private var mru: [WindowItem] = []
+    private var hasScanned = false
+    private var scanPending = false
+    private var lastScanEnd: CFTimeInterval = 0
+    private var mruGeneration = 0
+    private var lastSeen: [CGWindowID: CFTimeInterval] = [:]   // guarded by lock
+
+    private let scanQueue = DispatchQueue(label: "TrackpadGestures.WindowEngine.scan", qos: .userInitiated)
+
+    // Only touched on scanQueue
+    private var axByWid: [CGWindowID: AXUIElement] = [:]
+    private var noAXUntil: [CGWindowID: CFTimeInterval] = [:]
+    private var titleHints: [CGWindowID: String] = [:]   // last real AX title seen per window
+    private var fsWid: [String: CGWindowID] = [:]        // (pid, full-screen Space) -> window we last saw with a real AX element
+
+    private let debug = ProcessInfo.processInfo.environment["TPG_DEBUG"] != nil
+    private func debugLog(_ msg: @autoclosure () -> String) {
+        if debug { NSLog("TPG scan: %@", msg()) }
+    }
+    private func procName(_ pid: pid_t) -> String {
+        NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid \(pid)"
+    }
 
     private static let excludedBundleIDs: Set<String> = [
         "com.apple.dock",
@@ -93,541 +163,506 @@ final class WindowEngine {
         "com.apple.TextInputSwitcher"
     ]
 
-    private static let knownBrowserBundleIDs: Set<String> = [
-        "com.apple.Safari",
-        "com.apple.SafariTechnologyPreview",
-        "com.kagi.kagimacOS",
-        "com.google.Chrome",
-        "com.google.Chrome.canary",
-        "com.google.Chrome.beta",
-        "com.google.Chrome.dev",
-        "com.brave.Browser",
-        "com.brave.Browser.beta",
-        "com.brave.Browser.nightly",
-        "company.thebrowser.Browser",
-        "com.microsoft.edgemac",
-        "com.microsoft.edgemac.Canary",
-        "com.microsoft.edgemac.Dev",
-        "com.microsoft.edgemac.Beta",
-        "org.mozilla.firefox",
-        "org.mozilla.nightly",
-        "org.mozilla.firefoxdeveloperedition",
-        "com.vivaldi.Vivaldi",
-        "com.operasoftware.Opera",
-        "com.operasoftware.OperaGX",
-        "org.torproject.torbrowser",
-        "org.chromium.Chromium",
-        "org.mozilla.com.zen.browser",
-        "com.duckduckgo.macos.browser"
-    ]
-
-    private func isBrowserApp(_ app: NSRunningApplication) -> Bool {
-        guard let bid = app.bundleIdentifier?.lowercased() else { return false }
-        if WindowEngine.knownBrowserBundleIDs.contains(where: { $0.caseInsensitiveCompare(bid) == .orderedSame }) {
-            return true
-        }
-        return bid.contains("browser") || bid.contains("chrome") || bid.contains("firefox") || bid.contains("safari")
-    }
-
     init() {
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.recordActiveWindow()
+        let nc = NSWorkspace.shared.notificationCenter
+        let names: [NSNotification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification
+        ]
+        for name in names {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.requestRefresh()
+                self?.requestRefresh(after: 0.3)   // AX focus / Space info lags the notification slightly
+            }
         }
     }
 
-    func recordActiveWindow() {
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
-        let appEl = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appEl, 0.05)
-        let win: AXUIElement? = axAttr(appEl, kAXFocusedWindowAttribute as CFString, timeout: 0.05) ?? axAttr(appEl, kAXMainWindowAttribute as CFString, timeout: 0.05)
-        var wid: CGWindowID = kCGNullWindowID
-        if let w = win {
-            AXUIElementSetMessagingTimeout(w, 0.05)
-            var val: CGWindowID = 0
-            if _AXUIElementGetWindow(w, &val) == .success && val > 0 { wid = val }
+    // MARK: Public API
+
+    /// Instant: returns the cached list. Only the very first call may block while the initial scan runs.
+    func windows() -> [WindowItem] {
+        lock.lock(); let ready = hasScanned; lock.unlock()
+        if !ready {
+            scanQueue.sync {
+                self.lock.lock(); let done = self.hasScanned; self.lock.unlock()
+                if !done { self.performScan() }
+            }
         }
-        if let idx = mruHistory.firstIndex(where: {
-            if wid != kCGNullWindowID && $0.cgWindowID != kCGNullWindowID {
-                return $0.cgWindowID == wid
+        lock.lock(); defer { lock.unlock() }
+        return cache
+    }
+
+    /// Ask for a background re-scan. Coalesced; safe from any thread.
+    func requestRefresh(after delay: TimeInterval = 0, minInterval: CFTimeInterval = 0) {
+        if delay > 0 {
+            scanQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.requestRefresh(minInterval: minInterval)
             }
-            if let w = win, let itemAx = $0.axWindow {
-                return CFEqual(itemAx, w)
-            }
-            return $0.app.processIdentifier == app.processIdentifier
-        }) {
-            mruHistory.insert(mruHistory.remove(at: idx), at: 0)
+            return
+        }
+        lock.lock()
+        if scanPending || (minInterval > 0 && CACurrentMediaTime() - lastScanEnd < minInterval) {
+            lock.unlock()
+            return
+        }
+        scanPending = true
+        lock.unlock()
+        scanQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock(); self.scanPending = false; self.lock.unlock()
+            self.performScan()
         }
     }
 
     func promoteToMRUFront(_ item: WindowItem) {
-        mruHistory.removeAll { $0 == item }
-        mruHistory.insert(item, at: 0)
+        lock.lock()
+        mruGeneration += 1
+        mru.removeAll { $0 == item }
+        mru.insert(item, at: 0)
+        cache.removeAll { $0 == item }
+        cache.insert(item, at: 0)
+        lock.unlock()
     }
 
     func removeWindow(_ item: WindowItem) {
-        mruHistory.removeAll { $0 == item }
+        lock.lock()
+        mruGeneration += 1
+        mru.removeAll { $0 == item }
+        cache.removeAll { $0 == item }
+        lock.unlock()
     }
 
+    /// Switches Spaces if needed and makes the window key, via WindowServer (what AltTab does).
     func activateWindowServer(pid: pid_t, wid: CGWindowID) {
         guard wid != kCGNullWindowID else { return }
         var psn = ProcessSerialNumber()
         guard GetProcessForPID(pid, &psn) == 0 else { return }
 
-        // 0x200 (kCPSUserGenerated) | 0x1 (kSetFrontProcessFrontWindowOnly) = 0x201
-        _ = _slpsSetFrontProcessWithOptions?(&psn, wid, 0x201)
+        // 0x200 = kCPSUserGenerated
+        _ = _slpsSetFrontProcessWithOptions?(&psn, wid, 0x200)
 
-        // Synthesize window key & active events to WindowServer to activate traffic lights & keyboard routing
-        var eventBytes = [UInt8](repeating: 0, count: 0xf8)
-        eventBytes[0x04] = 0xf8
-        eventBytes[0x3a] = 0x10
-        var windowID = wid
-        withUnsafeBytes(of: &windowID) { rawWid in
-            for (i, b) in rawWid.enumerated() {
-                eventBytes[0x3c + i] = b
-            }
+        var bytes = [UInt8](repeating: 0, count: 0xf8)
+        bytes[0x04] = 0xf8
+        bytes[0x3a] = 0x10
+        withUnsafeBytes(of: wid) { raw in
+            for (i, b) in raw.enumerated() { bytes[0x3c + i] = b }
         }
-        for i in 0x20..<0x30 {
-            eventBytes[i] = 0xff
-        }
+        for i in 0x20..<0x30 { bytes[i] = 0xff }
 
-        // 0x01 = kCPSWindowFocusEvent
-        eventBytes[0x08] = 0x01
-        _ = _slpsPostEventRecordTo?(&psn, eventBytes)
-
-        // 0x02 = kCPSWindowActiveEvent
-        eventBytes[0x08] = 0x02
-        _ = _slpsPostEventRecordTo?(&psn, eventBytes)
+        bytes[0x08] = 0x01   // focus
+        _ = _slpsPostEventRecordTo?(&psn, bytes)
+        bytes[0x08] = 0x02   // active
+        _ = _slpsPostEventRecordTo?(&psn, bytes)
     }
 
-    func findAXUIElements(pid: pid_t, targetWids: Set<CGWindowID>, maxScan: UInt64 = 80) -> [CGWindowID: AXUIElement] {
-        guard !targetWids.isEmpty, let token = CFDataCreateMutable(kCFAllocatorDefault, 20) else { return [:] }
-        CFDataSetLength(token, 20)
-        guard let bytes = CFDataGetMutableBytePtr(token) else { return [:] }
-        memset(bytes, 0, 20)
-        var pidField = pid; memcpy(bytes, &pidField, 4)
-        var magic = Int32(0x636f636f); memcpy(bytes + 8, &magic, 4)
+    // MARK: Scan driver (scanQueue)
 
-        var remaining = targetWids
-        var result: [CGWindowID: AXUIElement] = [:]
-        var consecutiveMisses = 0
+    private func performScan() {
+        lock.lock(); let startGeneration = mruGeneration; lock.unlock()
 
-        for id in 0..<maxScan {
-            var idField = id
-            memcpy(bytes + 12, &idField, 8)
-            guard let unmanaged = _AXUIElementCreateWithRemoteToken(token) else {
-                consecutiveMisses += 1
-                if consecutiveMisses > 15 { break }
-                continue
-            }
-            let el = unmanaged.takeRetainedValue()
-            AXUIElementSetMessagingTimeout(el, 0.02)
-            var candidateWid: CGWindowID = 0
-            if _AXUIElementGetWindow(el, &candidateWid) == .success {
-                consecutiveMisses = 0
-                if remaining.contains(candidateWid) {
-                    var roleVal: AnyObject?
-                    if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleVal) == .success,
-                       let role = roleVal as? String, role == (kAXWindowRole as String) {
-                        result[candidateWid] = el
-                        remaining.remove(candidateWid)
-                        if remaining.isEmpty { break }
-                    }
-                }
-            } else {
-                consecutiveMisses += 1
-                if consecutiveMisses > 15 { break }
+        let result = scan()
+
+        let now = CACurrentMediaTime()
+        lock.lock()
+        for it in result.items where it.cgWindowID != kCGNullWindowID { lastSeen[it.cgWindowID] = now }
+        lastSeen = lastSeen.filter { now - $0.value < 60 }
+
+        // Order memory: a window that vanished only moments ago (Space transitions make windows flicker
+        // out of WindowServer's lists) keeps its MRU rank instead of being re-added at the end.
+        var memory: [WindowItem] = []
+        for old in mru {
+            if let cur = result.items.first(where: { $0 == old }) {
+                memory.append(cur)
+            } else if old.cgWindowID != kCGNullWindowID, now - (lastSeen[old.cgWindowID] ?? 0) < 6 {
+                memory.append(old)
             }
         }
-        return result
+        // Only trust the "frontmost" read if nobody promoted a window while we were scanning.
+        if mruGeneration == startGeneration, let front = result.front {
+            memory.removeAll { $0 == front }
+            memory.insert(front, at: 0)
+        }
+        let rest = result.items.sorted { (result.order[$0.cgWindowID] ?? Int.max) < (result.order[$1.cgWindowID] ?? Int.max) }
+        for item in rest where !memory.contains(where: { $0 == item }) { memory.append(item) }
+        let ordered = memory.filter { m in result.items.contains(where: { $0 == m }) }
+
+        let changed = !WindowEngine.sameList(cache, ordered)
+        cache = ordered
+        mru = memory
+        hasScanned = true
+        lastScanEnd = CACurrentMediaTime()
+        lock.unlock()
+
+        if changed {
+            let snapshot = ordered
+            DispatchQueue.main.async { [weak self] in self?.onChange?(snapshot) }
+        }
     }
 
-    func windows() -> [WindowItem] {
-        let cgList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
-        let layer0 = cgList.filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+    private static func sameList(_ a: [WindowItem], _ b: [WindowItem]) -> Bool {
+        guard a.count == b.count else { return false }
+        for (x, y) in zip(a, b) {
+            if x.cgWindowID != y.cgWindowID || x.title != y.title || x.subtitle != y.subtitle
+                || x.app.processIdentifier != y.app.processIdentifier { return false }
+        }
+        return true
+    }
 
-        let cgListAll = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
-        let allLayer0 = cgListAll.filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+    // MARK: Scan
 
-        var targetApps: [NSRunningApplication] = []
-        var seenPids = Set<pid_t>()
+    private func scan() -> (items: [WindowItem], front: WindowItem?, order: [CGWindowID: Int]) {
+        let ctx = buildContext()
+        let now = CACurrentMediaTime()
 
-        // 1. All regular applications
+        // 1. Which apps to ask
+        var apps: [NSRunningApplication] = []
+        var seen = Set<pid_t>()
+        func excluded(_ app: NSRunningApplication) -> Bool {
+            guard let bid = app.bundleIdentifier else { return false }
+            return WindowEngine.excludedBundleIDs.contains(bid) || bid == Bundle.main.bundleIdentifier
+        }
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && app.processIdentifier > 0 {
-            if let bid = app.bundleIdentifier, WindowEngine.excludedBundleIDs.contains(bid) || bid == Bundle.main.bundleIdentifier { continue }
-            if seenPids.insert(app.processIdentifier).inserted {
-                targetApps.append(app)
-            }
+            if excluded(app) { continue }
+            if seen.insert(app.processIdentifier).inserted { apps.append(app) }
+        }
+        // Accessory/helper apps that own a real window right now (Steam Helper, Teams Helper, ...),
+        // either on screen or in a full-screen Space.
+        for w in ctx.candidates where !seen.contains(w.pid) && w.bounds.width >= 100 && w.bounds.height >= 100 {
+            let inSomeSpace = !(ctx.spaces[w.wid] ?? []).isEmpty
+            guard ctx.onScreen.contains(w.wid) || (inSomeSpace && w.bounds.width >= 200 && w.bounds.height >= 200),
+                  let app = NSRunningApplication(processIdentifier: w.pid), !excluded(app) else { continue }
+            seen.insert(w.pid)
+            apps.append(app)
         }
 
-        // 2. Any accessory/helper applications that own layer 0 windows across all spaces (e.g. Steam Helper, Teams Helper, games/wine)
-        for info in allLayer0 {
-            if let pid = (info[kCGWindowOwnerPID as String] as? Int).map({ pid_t($0) }), pid > 0, !seenPids.contains(pid) {
-                if let app = NSRunningApplication(processIdentifier: pid) {
-                    if let bid = app.bundleIdentifier, WindowEngine.excludedBundleIDs.contains(bid) || bid == Bundle.main.bundleIdentifier { continue }
-                    var isCandidate = false
-                    if let bid = app.bundleIdentifier, (bid.hasSuffix(".helper") || (app.localizedName?.hasSuffix(" Helper") == true)) {
-                        isCandidate = true
-                    } else if let b = info[kCGWindowBounds as String] as? [String: Any] {
-                        let w = b["Width"] as? Double ?? 0
-                        let h = b["Height"] as? Double ?? 0
-                        if w >= 200 && h >= 200 {
-                            isCandidate = true
-                        }
-                    }
-                    if isCandidate {
-                        seenPids.insert(pid)
-                        targetApps.append(app)
-                    }
-                }
-            }
+        var appByPid: [pid_t: NSRunningApplication] = [:]
+        var infoByPid: [pid_t: AppInfo] = [:]
+        for app in apps {
+            appByPid[app.processIdentifier] = app
+            infoByPid[app.processIdentifier] = resolveAppInfo(app)
         }
 
-        var discovered: [WindowItem] = []
-        var byWid: [CGWindowID: WindowItem] = [:]
-
-        // Step 1: Discover windows on the current space via standard kAXWindows
-        for app in targetApps {
+        // 2. Windows on the current Space (AX only lists these) — apps are queried in parallel so one
+        //    slow/hung app costs its own timeout, not everyone's.
+        var perApp = [[WindowItem]](repeating: [], count: apps.count)
+        let resultLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: apps.count) { i in
+            let app = apps[i]
+            let info = infoByPid[app.processIdentifier]!
             let appEl = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(appEl, 0.05)
-            let axList: [AXUIElement] = axAttr(appEl, kAXWindowsAttribute as CFString, timeout: 0.05) ?? []
-            for axWin in axList {
-                guard let item = makeWindowItem(for: axWin, wid: nil, app: app, layer0: layer0, allLayer0: allLayer0) else { continue }
-                discovered.append(item)
-                if item.cgWindowID != kCGNullWindowID { byWid[item.cgWindowID] = item }
+            let axList: [AXUIElement] = axAttr(appEl, kAXWindowsAttribute as CFString, timeout: 0.3) ?? []
+            var out: [WindowItem] = []
+            for ax in axList {
+                setTimeout(ax, 0.25)
+                var w: CGWindowID = 0
+                let wid: CGWindowID = (_AXUIElementGetWindow(ax, &w) == .success && w > 0) ? w : kCGNullWindowID
+                if let item = self.makeItem(ax: ax, wid: wid, app: app, info: info, ctx: ctx) { out.append(item) }
             }
+            resultLock.lock(); perApp[i] = out; resultLock.unlock()
+        }
+        var items = perApp.flatMap { $0 }
+        var claimed = Set(items.compactMap { $0.cgWindowID != kCGNullWindowID ? $0.cgWindowID : nil })
+
+        // 3. Windows on other Spaces / native full-screen Spaces.
+        //    A WindowServer window only counts if it is assigned to a Space (ordered-out windows that
+        //    apps keep around are not), and then only if we can find a real AX window for it — or it is a
+        //    display-sized window in a full-screen Space (games and players that expose no AX tree).
+        // Remember real titles so the same window keeps its name when it is on another Space later.
+        for it in items where it.cgWindowID != kCGNullWindowID && it.axWindow != nil && it.title != it.appName {
+            titleHints[it.cgWindowID] = it.title
         }
 
-        // Step 2: Cross-space discovery (virtual desktops & full-screen spaces)
-        // Find layer 0 windows from allLayer0 not present in the current space AX list
-        var missingByPid: [pid_t: (app: NSRunningApplication, wids: Set<CGWindowID>)] = [:]
-        for info in allLayer0 {
-            guard let pid = (info[kCGWindowOwnerPID as String] as? Int).map({ pid_t($0) }),
-                  let wid = (info[kCGWindowNumber as String] as? Int).map({ CGWindowID($0) }),
-                  wid != kCGNullWindowID,
-                  byWid[wid] == nil,
-                  let app = targetApps.first(where: { $0.processIdentifier == pid }) else { continue }
-            if app.isHidden { continue }
-            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
-            guard alpha > 0.1 else { continue }
-            if let b = info[kCGWindowBounds as String] as? [String: Any] {
-                let w = b["Width"] as? Double ?? 0
-                let h = b["Height"] as? Double ?? 0
-                if w < 50 || h < 50 || h <= 40 { continue }
-            }
-
-            missingByPid[pid, default: (app: app, wids: [])].wids.insert(wid)
+        var missing: [pid_t: [CGWin]] = [:]
+        for w in ctx.candidates where !claimed.contains(w.wid) {
+            guard let app = appByPid[w.pid] else { debugLog("drop wid \(w.wid) [\(procName(w.pid))]: owner is not a target app"); continue }
+            guard !app.isHidden else { debugLog("drop wid \(w.wid) [\(procName(w.pid))]: app hidden"); continue }
+            guard !(ctx.spaces[w.wid] ?? []).isEmpty else { debugLog("drop wid \(w.wid) [\(procName(w.pid))]: not in any Space"); continue }
+            missing[w.pid, default: []].append(w)
         }
 
-        for (pid, tuple) in missingByPid {
-            let foundAx = findAXUIElements(pid: pid, targetWids: tuple.wids)
-            for wid in tuple.wids {
-                let axWin = foundAx[wid]
-                guard let item = makeWindowItem(for: axWin, wid: wid, app: tuple.app, layer0: layer0, allLayer0: allLayer0) else { continue }
-                discovered.append(item)
-                byWid[wid] = item
-            }
+        func fsKey(_ pid: pid_t, _ wid: CGWindowID) -> String? {
+            guard let sid = (ctx.spaces[wid] ?? []).first(where: { ctx.fsSpaces.contains($0) }) else { return nil }
+            return "\(pid)-\(sid)"
+        }
+        // (pid, full-screen Space) pairs that already have a real AX-backed window
+        var axBackedFS = Set<String>()
+        for it in items where it.cgWindowID != kCGNullWindowID && it.axWindow != nil {
+            if let k = fsKey(it.app.processIdentifier, it.cgWindowID) { axBackedFS.insert(k); fsWid[k] = it.cgWindowID }
         }
 
-        guard !discovered.isEmpty else { mruHistory.removeAll(); return [] }
-
-        // Clean and update existing MRU history with fresh metadata
-        var updated = mruHistory.compactMap { mru in discovered.first(where: { $0 == mru }) }
-
-        // Identify current frontmost window and put at position 0 in MRU list
-        if let frontApp = NSWorkspace.shared.frontmostApplication, frontApp.bundleIdentifier != Bundle.main.bundleIdentifier {
-            let appEl = AXUIElementCreateApplication(frontApp.processIdentifier)
-            AXUIElementSetMessagingTimeout(appEl, 0.05)
-            let win: AXUIElement? = axAttr(appEl, kAXFocusedWindowAttribute as CFString, timeout: 0.05) ?? axAttr(appEl, kAXMainWindowAttribute as CFString, timeout: 0.05)
-            var frontWid: CGWindowID = kCGNullWindowID
-            if let w = win {
-                AXUIElementSetMessagingTimeout(w, 0.05)
-                var val: CGWindowID = 0
-                if _AXUIElementGetWindow(w, &val) == .success && val > 0 { frontWid = val }
-            }
-            let frontItem = discovered.first(where: {
-                if frontWid != kCGNullWindowID && $0.cgWindowID != kCGNullWindowID {
-                    return $0.cgWindowID == frontWid
+        for (pid, wins) in missing {
+            guard let app = appByPid[pid], let info = infoByPid[pid] else { continue }
+            var found: [CGWindowID: AXUIElement] = [:]
+            var need = Set<CGWindowID>()
+            for w in wins {
+                if let el = axByWid[w.wid], axElementStillValid(el, wid: w.wid) {
+                    found[w.wid] = el
+                } else if (noAXUntil[w.wid] ?? 0) > now {
+                    continue   // recently failed; don't pay for it again yet
+                } else {
+                    need.insert(w.wid)
                 }
-                if let w = win, let itemAx = $0.axWindow {
-                    return CFEqual(itemAx, w)
+            }
+            if !need.isEmpty {
+                let got = findAXElements(pid: pid, targets: need, budget: 0.25)
+                for (wid, el) in got { axByWid[wid] = el; found[wid] = el }
+                for wid in need where got[wid] == nil { noAXUntil[wid] = now + 8 }
+            }
+
+            // Pass 1: windows we found a real AX element for
+            for w in wins {
+                guard let ax = found[w.wid] else { continue }
+                guard !claimed.contains(w.wid),
+                      let item = makeItem(ax: ax, wid: w.wid, app: app, info: info, ctx: ctx, hint: titleHints[w.wid]) else {
+                    debugLog("drop wid \(w.wid) [\(info.name)]: AX window rejected"); continue
                 }
-                return $0.app.processIdentifier == frontApp.processIdentifier || $0.parentApp?.processIdentifier == frontApp.processIdentifier
-            })
-            if let front = frontItem {
-                updated.removeAll { $0 == front }
-                updated.insert(front, at: 0)
+                claimed.insert(w.wid)
+                items.append(item)
+                if let k = fsKey(pid, w.wid) { axBackedFS.insert(k); fsWid[k] = w.wid }
+                debugLog("keep wid \(w.wid) [\(info.name)] via AX: \(item.title)")
+            }
+
+            // Pass 2: AX-less windows — only display-sized windows in a full-screen Space, one per (app, Space)
+            var eligible: [String: [CGWin]] = [:]
+            for w in wins where found[w.wid] == nil {
+                guard let key = fsKey(pid, w.wid), ctx.coversDisplay(w.bounds) else {
+                    debugLog("drop wid \(w.wid) [\(info.name)]: no AX element and not a full-screen display-sized window")
+                    continue
+                }
+                if axBackedFS.contains(key) { debugLog("drop wid \(w.wid) [\(info.name)]: duplicate of an AX-backed window in the same Space"); continue }
+                eligible[key, default: []].append(w)
+            }
+            var fallbacks: [String: CGWin] = [:]
+            for (key, list) in eligible {
+                // Prefer the window previously seen with a real AX element: keeps its identity (MRU rank, title) stable
+                // between "inside the game" and "on another desktop".
+                guard let pick = list.first(where: { $0.wid == fsWid[key] })
+                        ?? list.max(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }) else { continue }
+                fallbacks[key] = pick
+                for other in list where other.wid != pick.wid {
+                    debugLog("drop wid \(other.wid) [\(info.name)]: duplicate full-screen window")
+                }
+            }
+            for (_, w) in fallbacks {
+                guard !claimed.contains(w.wid),
+                      let item = makeItem(ax: nil, wid: w.wid, app: app, info: info, ctx: ctx, hint: titleHints[w.wid]) else { continue }
+                claimed.insert(w.wid)
+                items.append(item)
+                debugLog("keep wid \(w.wid) [\(info.name)] full-screen fallback: \(item.title)")
             }
         }
 
-        // Append any windows in layer 0 z-order that aren't yet in MRU history
-        for info in layer0 {
-            if let wid = (info[kCGWindowNumber as String] as? Int).map({ CGWindowID($0) }),
-               let item = byWid[wid], !updated.contains(where: { $0 == item }) {
-                updated.append(item)
+        axByWid = axByWid.filter { ctx.byWid[$0.key] != nil }
+        noAXUntil = noAXUntil.filter { ctx.byWid[$0.key] != nil && $0.value > now }
+        titleHints = titleHints.filter { ctx.byWid[$0.key] != nil }
+        fsWid = fsWid.filter { ctx.byWid[$0.value] != nil }
+
+        // 4. Which of those is frontmost right now?
+        var front: WindowItem? = nil
+        if let fa = NSWorkspace.shared.frontmostApplication, fa.bundleIdentifier != Bundle.main.bundleIdentifier {
+            var frontWid = kCGNullWindowID
+            let appEl = AXUIElementCreateApplication(fa.processIdentifier)
+            let focused: AXUIElement? = axAttr(appEl, kAXFocusedWindowAttribute as CFString, timeout: 0.2)
+                ?? axAttr(appEl, kAXMainWindowAttribute as CFString, timeout: 0.2)
+            if let f = focused {
+                var w: CGWindowID = 0
+                if _AXUIElementGetWindow(f, &w) == .success && w > 0 { frontWid = w }
+            }
+            if frontWid == kCGNullWindowID,
+               let w = ctx.candidates.first(where: { ctx.onScreen.contains($0.wid) && $0.pid == fa.processIdentifier }) {
+                frontWid = w.wid
+            }
+            if frontWid != kCGNullWindowID { front = items.first(where: { $0.cgWindowID == frontWid }) }
+            if front == nil {
+                front = items.first(where: {
+                    $0.app.processIdentifier == fa.processIdentifier || $0.parentApp?.processIdentifier == fa.processIdentifier
+                })
             }
         }
 
-        // Append any windows in allLayer0 z-order (other spaces / full-screen virtual desktops)
-        for info in allLayer0 {
-            if let wid = (info[kCGWindowNumber as String] as? Int).map({ CGWindowID($0) }),
-               let item = byWid[wid], !updated.contains(where: { $0 == item }) {
-                updated.append(item)
-            }
-        }
-
-        // Append any remaining discovered windows (minimized or other spaces)
-        for item in discovered where !updated.contains(where: { $0 == item }) { updated.append(item) }
-
-        let consolidated = consolidateFullscreenWindows(updated, allLayer0: allLayer0)
-        mruHistory = consolidated
-        return consolidated
+        return (items, front, ctx.order)
     }
 
-    private func consolidateFullscreenWindows(_ items: [WindowItem], allLayer0: [[String: Any]]) -> [WindowItem] {
+    private func buildContext() -> ScanContext {
         let cid = CGSMainConnectionID()
+        let onList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+        let allList = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+
+        func parse(_ info: [String: Any]) -> CGWin? {
+            guard (info[kCGWindowLayer as String] as? Int) == 0,
+                  let num = info[kCGWindowNumber as String] as? Int,
+                  let pidNum = info[kCGWindowOwnerPID as String] as? Int else { return nil }
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+            guard alpha > 0.1,
+                  let bd = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bd as CFDictionary),
+                  rect.width >= 50, rect.height >= 50 else { return nil }
+            return CGWin(wid: CGWindowID(num), pid: pid_t(pidNum), bounds: rect,
+                         name: (info[kCGWindowName as String] as? String) ?? "")
+        }
+
+        let onWins = onList.compactMap(parse)
+        let candidates = allList.compactMap(parse)
+
+        var byWid: [CGWindowID: CGWin] = [:]
+        var order: [CGWindowID: Int] = [:]
+        var spaces: [CGWindowID: [Int]] = [:]
+        for (i, w) in candidates.enumerated() {
+            byWid[w.wid] = w
+            order[w.wid] = i
+            let arr = CGSCopySpacesForWindows(cid, 0x7, [NSNumber(value: w.wid)] as CFArray) as? [NSNumber]
+            spaces[w.wid] = arr?.map { $0.intValue } ?? []
+        }
+
         var fsSpaces = Set<Int>()
         if let displays = CGSCopyManagedDisplaySpaces(cid) as? [[String: Any]] {
             for d in displays {
-                if let spaces = d["Spaces"] as? [[String: Any]] {
-                    for s in spaces where (s["type"] as? Int) == 4 {
-                        if let id = s["id64"] as? Int ?? s["id"] as? Int {
-                            fsSpaces.insert(id)
-                        }
+                for s in (d["Spaces"] as? [[String: Any]]) ?? [] where (s["type"] as? Int) == 4 {
+                    if let id = (s["id64"] as? NSNumber)?.intValue ?? (s["ManagedSpaceID"] as? NSNumber)?.intValue {
+                        fsSpaces.insert(id)
                     }
                 }
             }
         }
 
-        func windowBounds(for wid: CGWindowID) -> CGRect? {
-            guard wid != kCGNullWindowID,
-                  let info = allLayer0.first(where: { ($0[kCGWindowNumber as String] as? Int).map(CGWindowID.init) == wid }),
-                  let b = info[kCGWindowBounds as String] as? [String: Any],
-                  let x = b["X"] as? Double,
-                  let y = b["Y"] as? Double,
-                  let w = b["Width"] as? Double,
-                  let h = b["Height"] as? Double else { return nil }
-            return CGRect(x: x, y: y, width: w, height: h)
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        let displays = ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+
+        return ScanContext(candidates: candidates,
+                           byWid: byWid,
+                           onScreen: Set(onWins.map { $0.wid }),
+                           onScreenPids: Set(onWins.map { $0.pid }),
+                           spaces: spaces,
+                           fsSpaces: fsSpaces,
+                           displays: displays,
+                           order: order)
+    }
+
+    // MARK: AX discovery for other Spaces
+
+    private func axElementStillValid(_ el: AXUIElement, wid: CGWindowID) -> Bool {
+        setTimeout(el, 0.05)
+        var w: CGWindowID = 0
+        return _AXUIElementGetWindow(el, &w) == .success && w == wid
+    }
+
+    /// AX will not list windows on other Spaces, but elements can be built from a remote token
+    /// (pid + element id). Found elements are cached per window, so this is a one-time cost per window.
+    private func findAXElements(pid: pid_t, targets: Set<CGWindowID>, budget: CFTimeInterval) -> [CGWindowID: AXUIElement] {
+        var bytes = [UInt8](repeating: 0, count: 20)
+        withUnsafeBytes(of: pid) { raw in for (i, b) in raw.enumerated() { bytes[i] = b } }
+        let magic: Int32 = 0x636f636f
+        withUnsafeBytes(of: magic) { raw in for (i, b) in raw.enumerated() { bytes[8 + i] = b } }
+
+        let deadline = CACurrentMediaTime() + budget
+        var remaining = targets
+        var result: [CGWindowID: AXUIElement] = [:]
+
+        for id in 0..<UInt64(1000) {
+            if CACurrentMediaTime() > deadline { break }
+            withUnsafeBytes(of: id) { raw in for (i, b) in raw.enumerated() { bytes[12 + i] = b } }
+            guard let data = CFDataCreate(kCFAllocatorDefault, bytes, bytes.count),
+                  let el = _AXUIElementCreateWithRemoteToken(data)?.takeRetainedValue() else { continue }
+            let subrole: String? = axAttr(el, kAXSubroleAttribute as CFString, timeout: 0.05)
+            guard subrole == "AXStandardWindow" || subrole == "AXDialog" else { continue }
+            var wid: CGWindowID = 0
+            guard _AXUIElementGetWindow(el, &wid) == .success, remaining.contains(wid) else { continue }
+            result[wid] = el
+            remaining.remove(wid)
+            if remaining.isEmpty { break }
         }
-
-        struct WinMeta {
-            let item: WindowItem
-            let isFS: Bool
-            let subrole: String
-        }
-
-        var metas: [WinMeta] = []
-        for item in items {
-            let spaces = (CGSCopySpacesForWindows(cid, 0x7, [item.cgWindowID] as CFArray) as? [NSNumber])?.map { $0.intValue } ?? []
-            let inFsSpace = spaces.contains(where: { fsSpaces.contains($0) })
-            var axFS = false
-            var subrole = ""
-            if let ax = item.axWindow {
-                AXUIElementSetMessagingTimeout(ax, 0.03)
-                var fsVal: AnyObject?
-                if AXUIElementCopyAttributeValue(ax, "AXFullScreen" as CFString, &fsVal) == .success, let b = fsVal as? Bool {
-                    axFS = b
-                }
-                var srVal: AnyObject?
-                if AXUIElementCopyAttributeValue(ax, kAXSubroleAttribute as CFString, &srVal) == .success, let s = srVal as? String {
-                    subrole = s
-                }
-            }
-            metas.append(WinMeta(item: item, isFS: inFsSpace || axFS, subrole: subrole))
-        }
-
-        var result: [WindowItem] = []
-        var removedWids = Set<CGWindowID>()
-
-        for i in 0..<metas.count {
-            let meta = metas[i]
-            if removedWids.contains(meta.item.cgWindowID) { continue }
-
-            let app = meta.item.app
-            let isBrowser = isBrowserApp(app)
-
-            // Fast exit: if this app only has one window in total, it cannot be paired with another window
-            let appWindowsCount = metas.reduce(0) { $1.item.app.processIdentifier == app.processIdentifier ? $0 + 1 : $0 }
-            if appWindowsCount < 2 {
-                result.append(meta.item)
-                continue
-            }
-
-            if meta.isFS {
-                // Fullscreen window: check if it's a browser video or dialog overlay pairing with a desktop tab window
-                let isFsCandidate = isBrowser || meta.subrole == "AXDialog" || meta.item.title == meta.item.appName || meta.item.title.isEmpty
-                if isFsCandidate {
-                    let fsBounds = windowBounds(for: meta.item.cgWindowID)
-                    var bestPartner: WinMeta? = nil
-
-                    for j in 0..<metas.count where j != i {
-                        let candidate = metas[j]
-                        if removedWids.contains(candidate.item.cgWindowID) { continue }
-                        guard candidate.item.app.processIdentifier == app.processIdentifier, !candidate.isFS else { continue }
-
-                        if bestPartner == nil {
-                            bestPartner = candidate
-                        } else {
-                            // Prefer matching title if FS title is meaningful
-                            if !meta.item.title.isEmpty && meta.item.title != meta.item.appName && candidate.item.title == meta.item.title {
-                                bestPartner = candidate
-                                break
-                            }
-                            // Prefer matching bounds/size
-                            if let fsB = fsBounds, let candB = windowBounds(for: candidate.item.cgWindowID) {
-                                if abs(fsB.width - candB.width) < 20 && abs(fsB.height - candB.height) < 20 {
-                                    bestPartner = candidate
-                                }
-                            }
-                        }
-                    }
-
-                    if let partner = bestPartner {
-                        let richTitle = (!partner.item.title.isEmpty && partner.item.title != partner.item.appName) ? partner.item.title : meta.item.title
-                        let subtitle = partner.item.subtitle ?? meta.item.subtitle
-                        let consolidated = WindowItem(
-                            appName: meta.item.appName,
-                            subtitle: subtitle,
-                            appIcon: meta.item.appIcon ?? partner.item.appIcon,
-                            title: richTitle,
-                            axWindow: meta.item.axWindow ?? partner.item.axWindow,
-                            cgWindowID: meta.item.cgWindowID,
-                            app: meta.item.app,
-                            parentApp: meta.item.parentApp ?? partner.item.parentApp
-                        )
-                        removedWids.insert(partner.item.cgWindowID)
-                        result.append(consolidated)
-                        continue
-                    }
-                }
-            } else {
-                // Non-fullscreen window: check if a subsequent FS window pairs with this desktop window
-                if isBrowser {
-                    let candBounds = windowBounds(for: meta.item.cgWindowID)
-                    var bestPartner: WinMeta? = nil
-
-                    for j in (i + 1)..<metas.count {
-                        let candidate = metas[j]
-                        if removedWids.contains(candidate.item.cgWindowID) { continue }
-                        guard candidate.item.app.processIdentifier == app.processIdentifier, candidate.isFS else { continue }
-                        let canMatch = isBrowser || candidate.subrole == "AXDialog" || candidate.item.title == candidate.item.appName || candidate.item.title.isEmpty
-                        guard canMatch else { continue }
-
-                        if bestPartner == nil {
-                            bestPartner = candidate
-                        } else {
-                            if !candidate.item.title.isEmpty && candidate.item.title != candidate.item.appName && candidate.item.title == meta.item.title {
-                                bestPartner = candidate
-                                break
-                            }
-                            if let candB = candBounds, let fsB = windowBounds(for: candidate.item.cgWindowID) {
-                                if abs(fsB.width - candB.width) < 20 && abs(fsB.height - candB.height) < 20 {
-                                    bestPartner = candidate
-                                }
-                            }
-                        }
-                    }
-
-                    if let partner = bestPartner {
-                        let richTitle = (!meta.item.title.isEmpty && meta.item.title != meta.item.appName) ? meta.item.title : partner.item.title
-                        let subtitle = meta.item.subtitle ?? partner.item.subtitle
-                        let consolidated = WindowItem(
-                            appName: meta.item.appName,
-                            subtitle: subtitle,
-                            appIcon: meta.item.appIcon ?? partner.item.appIcon,
-                            title: richTitle,
-                            axWindow: partner.item.axWindow ?? meta.item.axWindow,
-                            cgWindowID: partner.item.cgWindowID,
-                            app: meta.item.app,
-                            parentApp: meta.item.parentApp ?? partner.item.parentApp
-                        )
-                        removedWids.insert(partner.item.cgWindowID)
-                        result.append(consolidated)
-                        continue
-                    }
-                }
-            }
-
-            result.append(meta.item)
-        }
-
         return result
     }
 
-    private func makeWindowItem(for axWindow: AXUIElement?, wid: CGWindowID? = nil, app: NSRunningApplication, layer0: [[String: Any]], allLayer0: [[String: Any]]) -> WindowItem? {
-        if let axWin = axWindow {
-            AXUIElementSetMessagingTimeout(axWin, 0.03)
-            let role: String = axAttr(axWin, kAXRoleAttribute as CFString, timeout: 0.03) ?? ""
+    // MARK: Building items
+
+    private func makeItem(ax: AXUIElement?, wid: CGWindowID, app: NSRunningApplication, info: AppInfo, ctx: ScanContext, hint: String? = nil) -> WindowItem? {
+        let hasWid = wid != kCGNullWindowID
+        var subrole = ""
+        var minimized = false
+        var title = ""
+
+        if let ax = ax {
+            setTimeout(ax, 0.25)
+            let role: String = axAttr(ax, kAXRoleAttribute as CFString) ?? ""
             if !role.isEmpty && role != (kAXWindowRole as String) { return nil }
-
-            let subrole: String = axAttr(axWin, kAXSubroleAttribute as CFString, timeout: 0.03) ?? ""
+            subrole = axAttr(ax, kAXSubroleAttribute as CFString) ?? ""
             if subrole == "AXDesktopWindow" || subrole == "AXSystemDialog" { return nil }
-        }
+            if let s = axSize(ax), s.width < 50 || s.height < 50 { return nil }
 
-        var size: CGSize? = nil
-        if let axWin = axWindow {
-            size = axSize(axWin, timeout: 0.03)
-        } else if let w = wid, let info = allLayer0.first(where: { ($0[kCGWindowNumber as String] as? Int).map(CGWindowID.init) == w }),
-                  let b = info[kCGWindowBounds as String] as? [String: Any] {
-            let bw = b["Width"] as? Double ?? 0
-            let bh = b["Height"] as? Double ?? 0
-            size = CGSize(width: bw, height: bh)
-        }
-        if let s = size, (s.width < 50 || s.height < 50) { return nil }
-
-        var isMinimized = false
-        if let axWin = axWindow {
-            AXUIElementSetMessagingTimeout(axWin, 0.03)
-            var minVal: AnyObject?
-            isMinimized = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minVal) == .success) && ((minVal as? Bool) == true)
-        }
-
-        // Resolve CGWindowID
-        var cgWid: CGWindowID = wid ?? kCGNullWindowID
-        if cgWid == kCGNullWindowID, let axWin = axWindow {
-            var w: CGWindowID = 0
-            if _AXUIElementGetWindow(axWin, &w) == .success && w > 0 {
-                cgWid = w
-            } else {
-                // Fallback: match by PID and bounds
-                cgWid = matchingWindowID(for: app, size: size, layer0: layer0)
-            }
-        }
-
-        // Determine if window is actively on-screen in current space
-        let isOnScreen = (cgWid != kCGNullWindowID && layer0.contains(where: { ($0[kCGWindowNumber as String] as? Int).map(CGWindowID.init) == cgWid }))
-            || (layer0.contains(where: { ($0[kCGWindowOwnerPID as String] as? Int) == Int(app.processIdentifier) }))
-
-        // Filter out closed / phantom / hidden windows
-        if !isOnScreen && !isMinimized {
-            if app.isHidden {
-                return nil
-            }
-            // Check if there is a valid window on another space
-            let hasSpaceWindow = allLayer0.contains { info in
-                guard let pid = info[kCGWindowOwnerPID as String] as? Int, pid == Int(app.processIdentifier) else { return false }
-                let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
-                guard alpha > 0.1 else { return false }
-                if let b = info[kCGWindowBounds as String] as? [String: Any] {
-                    let w = b["Width"] as? Double ?? 0
-                    let h = b["Height"] as? Double ?? 0
-                    if w < 50 || h < 50 { return false }
+            // Helper/accessory processes (Steam's CEF helper, Teams, ...) also own transient popups and
+            // dropdown menus. Real windows from them are standard windows with title-bar buttons.
+            if app.activationPolicy != .regular {
+                let okSubrole = subrole == "AXStandardWindow" || subrole == "AXDialog"
+                var hasChrome = false
+                for key in [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute] {
+                    var v: AnyObject?
+                    if AXUIElementCopyAttributeValue(ax, key as CFString, &v) == .success, v != nil { hasChrome = true; break }
                 }
-                if cgWid != kCGNullWindowID, let num = (info[kCGWindowNumber as String] as? Int).map(CGWindowID.init) {
-                    return num == cgWid
+                // Frameless apps (Steam) have no title-bar buttons, so a titled, reasonably large window also counts.
+                let probeTitle: String = (axAttr(ax, kAXTitleAttribute as CFString) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let sz = axSize(ax) ?? .zero
+                let looksReal = hasChrome || (!probeTitle.isEmpty && sz.width >= 300 && sz.height >= 200)
+                if !okSubrole || !looksReal {
+                    debugLog("drop wid \(wid) [\(info.name)]: helper-owned window looks like a popup (subrole=\(subrole.isEmpty ? "none" : subrole), buttons=\(hasChrome), title=\"\(probeTitle)\", size=\(Int(sz.width))x\(Int(sz.height)))")
+                    return nil
                 }
-                return true
             }
-            if !hasSpaceWindow {
-                return nil
-            }
+            minimized = axAttr(ax, kAXMinimizedAttribute as CFString) ?? false
+            title = (axAttr(ax, kAXTitleAttribute as CFString) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
+        // Visible, minimized, or assigned to a Space — otherwise it's a closed/ordered-out leftover.
+        let onScreen = hasWid ? ctx.onScreen.contains(wid) : ctx.onScreenPids.contains(app.processIdentifier)
+        if !onScreen && !minimized {
+            if app.isHidden || !hasWid || (ctx.spaces[wid] ?? []).isEmpty { return nil }
+        }
+
+        if title.isEmpty {
+            if let ax = ax {
+                if subrole == "AXUnknown" { return nil }
+                let doc: String = axAttr(ax, kAXDocumentAttribute as CFString) ?? ""
+                let desc: String = axAttr(ax, kAXDescriptionAttribute as CFString) ?? ""
+                if !doc.isEmpty {
+                    title = URL(string: doc)?.lastPathComponent ?? URL(fileURLWithPath: doc).lastPathComponent
+                } else {
+                    title = desc
+                }
+            }
+            if title.isEmpty, let h = hint, !h.isEmpty { title = h }
+            // kCGWindowName is only populated for other apps when Screen Recording is granted
+            if title.isEmpty, hasWid, let n = ctx.byWid[wid]?.name.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+                title = n
+            }
+            if title.isEmpty { title = info.name }
+        }
+
+        if app.bundleIdentifier == "com.apple.finder" && (title == "Desktop" || title == "Desktop 1") { return nil }
+
+        let parsed = parseTitleAndSubtitle(title, appName: info.name)
+        var subtitle = parsed.1
+        if hasWid && ctx.inFullScreenSpace(wid) {
+            subtitle = subtitle.map { "\($0) · Full Screen" } ?? "Full Screen"
+        }
+
+        debugLog("keep wid \(wid) [\(info.name)] subrole=\(subrole.isEmpty ? "none" : subrole) title=\(parsed.0)")
+        return WindowItem(appName: info.name, subtitle: subtitle, appIcon: info.icon, title: parsed.0,
+                          axWindow: ax, cgWindowID: wid, app: app, parentApp: info.parent)
+    }
+
+    private func resolveAppInfo(_ app: NSRunningApplication) -> AppInfo {
         var appName = app.localizedName ?? app.bundleURL?.lastPathComponent ?? "Application"
         var appIcon = app.icon
         var parentApp: NSRunningApplication? = nil
 
-        // Resolve parent application for helper processes (e.g. Steam Helper -> Steam, Teams Helper -> Microsoft Teams)
+        // Helper processes -> real app (Steam Helper -> Steam, Teams Helper -> Microsoft Teams)
         if let bundleId = app.bundleIdentifier, bundleId.hasSuffix(".helper") {
             let parentBundleId = String(bundleId.dropLast(".helper".count))
             if let pApp = NSRunningApplication.runningApplications(withBundleIdentifier: parentBundleId).first {
@@ -646,38 +681,7 @@ final class WindowEngine {
                 appName = clean
             }
         }
-
-        var title = ""
-        if let axWin = axWindow {
-            title = (axAttr(axWin, kAXTitleAttribute as CFString) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if title.isEmpty {
-                let subrole: String = axAttr(axWin, kAXSubroleAttribute as CFString) ?? ""
-                if subrole == "AXUnknown" { return nil }
-                let doc: String = axAttr(axWin, kAXDocumentAttribute as CFString) ?? ""
-                let desc: String = axAttr(axWin, kAXDescriptionAttribute as CFString) ?? ""
-                title = !doc.isEmpty ? URL(fileURLWithPath: doc).lastPathComponent : (!desc.isEmpty ? desc : appName)
-            }
-        }
-
-        // If title is still empty, check CGWindowName from allLayer0
-        if title.isEmpty, cgWid != kCGNullWindowID {
-            if let info = allLayer0.first(where: { ($0[kCGWindowNumber as String] as? Int).map(CGWindowID.init) == cgWid }),
-               let cgName = info[kCGWindowName as String] as? String, !cgName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                title = cgName.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        if title.isEmpty {
-            title = appName
-        }
-
-        // Strict Finder rule: Finder must be completely excluded unless at least one standard file/directory window is open
-        if app.bundleIdentifier == "com.apple.finder" && (title == "Desktop" || title == "Desktop 1") {
-            return nil
-        }
-
-        let (cleanTitle, subtitle) = parseTitleAndSubtitle(title, appName: appName)
-
-        return WindowItem(appName: appName, subtitle: subtitle, appIcon: appIcon, title: cleanTitle, axWindow: axWindow, cgWindowID: cgWid, app: app, parentApp: parentApp)
+        return AppInfo(name: appName, icon: appIcon, parent: parentApp)
     }
 
     private static let profileRegex = try? NSRegularExpression(pattern: #"^(Personal|Work|School|Default|Profile \d+|Guest)\s*[—–-]\s*"#, options: .caseInsensitive)
@@ -686,7 +690,7 @@ final class WindowEngine {
         var title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var subtitle: String? = nil
 
-        // 1. Check for Safari / Browser Profile prefixes (e.g. "Personal — Page Title" or "Work — Page Title")
+        // 1. Browser profile prefixes ("Personal — Page Title")
         if let regex = WindowEngine.profileRegex,
            let match = regex.firstMatch(in: title, range: NSRange(location: 0, length: title.utf16.count)),
            let range = Range(match.range, in: title) {
@@ -694,13 +698,13 @@ final class WindowEngine {
             title = String(title[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // 2. Strip redundant trailing app name suffix (e.g. " — Safari", " - Google Chrome", " — Visual Studio Code")
+        // 2. Redundant trailing app-name suffix
         let suffixes = [" — \(appName)", " - \(appName)", " — Safari", " - Safari", " — Google Chrome", " - Google Chrome", " — Brave", " - Brave", " — Arc", " - Arc", " — Firefox", " - Firefox", " — Visual Studio Code", " - Visual Studio Code", " — Antigravity IDE", " - Antigravity IDE", " — Cursor", " - Cursor", " — Xcode", " - Xcode"]
         for s in suffixes where title.hasSuffix(s) {
             title = String(title.dropLast(s.count)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // 3. For IDEs & Editors, if title has "Project — File" or "File — Project", extract project into subtitle if no profile was found
+        // 3. "Project — File" / "File — Project" for editors
         if subtitle == nil {
             let parts = title.components(separatedBy: " — ")
             if parts.count == 2 {
@@ -710,20 +714,5 @@ final class WindowEngine {
             }
         }
         return (title.isEmpty ? appName : title, subtitle)
-    }
-
-    private func matchingWindowID(for app: NSRunningApplication, size: CGSize?, layer0: [[String: Any]]) -> CGWindowID {
-        let wins = layer0.filter { ($0[kCGWindowOwnerPID as String] as? Int) == Int(app.processIdentifier) }
-        if wins.count == 1, let wid = wins[0][kCGWindowNumber as String] as? Int { return CGWindowID(wid) }
-        if let s = size, let best = wins.min(by: { a, b in
-            let bA = a[kCGWindowBounds as String] as? [String: Any] ?? [:]
-            let bB = b[kCGWindowBounds as String] as? [String: Any] ?? [:]
-            let dA = abs((bA["Width"] as? Double ?? 0) - Double(s.width)) + abs((bA["Height"] as? Double ?? 0) - Double(s.height))
-            let dB = abs((bB["Width"] as? Double ?? 0) - Double(s.width)) + abs((bB["Height"] as? Double ?? 0) - Double(s.height))
-            return dA < dB
-        }), let wid = best[kCGWindowNumber as String] as? Int {
-            return CGWindowID(wid)
-        }
-        return (wins.first?[kCGWindowNumber as String] as? Int).map { CGWindowID($0) } ?? kCGNullWindowID
     }
 }
