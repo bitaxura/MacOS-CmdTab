@@ -1,165 +1,145 @@
 # TrackpadGestures (MacOS-AltTab)
 
-A lightweight, high-performance native macOS utility that brings **Windows-style Alt-Tab window switching**, **2D spatial multitouch trackpad gestures**, and **middle-click emulation** to macOS.
+A small native macOS menu bar app that adds **Windows-style window switching**, **three-finger trackpad gestures**, and **middle-click emulation**. Written in Swift with no external dependencies.
 
-Built entirely in Swift using native macOS APIs (`MultitouchSupport`, `Accessibility`, `CoreGraphics`), running quietly as a menu bar accessory app with zero external dependencies and near-zero resource usage.
+> **Status:** built and tested on **macOS 27 only**. Other versions are untested.
+> It relies on private Apple APIs (see [Private APIs](#private-apis)), so a macOS update can break it.
 
 ---
 
 ## Features
 
-### Windows-Style Alt-Tab Window Switcher
-macOS by default switches between *applications*, not individual *windows*. TrackpadGestures provides a true individual window switcher:
-- **True MRU Z-Order**: Lists all visible and active windows in Most Recently Used (MRU) order.
-- **Rich Window Cards**: Displays high-resolution app icons, cleaned window titles, and contextual subtitles (e.g., Safari/Chrome profile badges like *Personal* or *Work*, and IDE project/file badges).
-- **Grid Layout with Mouse & Keyboard Support**: Smart multi-column grid layout with smooth hover effects, click-to-activate, and arrow key navigation.
-- **Multi-Monitor Aware**: Automatically centers the switcher overlay on the screen containing your active mouse cursor.
-- **Window Management on the Fly**: Close windows (<kbd>⌘ Cmd</kbd> + <kbd>W</kbd>) or quit apps (<kbd>⌘ Cmd</kbd> + <kbd>Q</kbd>) directly from the switcher overlay.
-- **Unminimize & Raise**: Automatically restores minimized windows and brings the selected window directly to the front.
+### Window switcher
+
+macOS switches between *applications*. This switches between individual *windows*.
+
+- **Most-recently-used order**, with minimized windows restored and raised when selected.
+- **All Spaces and full-screen apps.** Windows on other desktops, other displays, and in full-screen Spaces (including games) are listed, and selecting one switches Spaces. Full-screen windows are labeled, e.g. *Full-screen window · Space 3*.
+- **Clean cards.** App icon, cleaned-up window title, and a subtitle such as a browser profile (*Personal*, *Work*) or an editor's project name. Helper processes (Steam, Discord, Slack, Teams) are shown under their parent app, and popups and dropdown menus are filtered out.
+- **Grid layout** with mouse hover, click-to-activate, and arrow-key navigation. A small cursor deadzone stops the pointer's starting position from selecting a card.
+- **Opens from a cache.** Windows are discovered on a background queue, and the cache is refreshed when you put three fingers down or press <kbd>⌘</kbd>. The panel opens from the cache and updates in place without reshuffling cards.
+- **Multi-monitor aware.** Appears on the screen with the mouse cursor.
+- **Close or quit from the switcher** with <kbd>⌘</kbd> + <kbd>W</kbd> or <kbd>⌘</kbd> + <kbd>Q</kbd>.
+
+### Trackpad gestures
+
+Reads raw finger contacts from Apple's `MultitouchSupport.framework`.
+
+- **Three-finger swipe** opens the switcher. Keep moving in any direction to move around the card grid, and lift your fingers to switch. Movement follows screen direction (up = row above, right = column to the right) and stops at the edges instead of wrapping.
+- **Three-finger tap** sends a middle click. Useful for opening links in background tabs, closing tabs, and panning in CAD and 3D apps.
+- **Scroll suppression** during a three-finger gesture and while the switcher is open, so background apps don't scroll.
+- **Palm rejection** uses contact size, ellipse axis, bottom-edge and corner zones, finger clustering, and landing-time checks. Four-finger system gestures are left alone.
+- **Sleep/wake handling.** Multitouch listeners reconnect after the Mac or display wakes. It has not crashed in testing.
+
+### Keyboard
+
+<kbd>⌘</kbd> + <kbd>Tab</kbd> is intercepted with a low-level `CGEventTap`.
+
+| Shortcut | Action |
+| :--- | :--- |
+| <kbd>⌘</kbd> + <kbd>Tab</kbd> | Next window |
+| <kbd>⇧</kbd> + <kbd>⌘</kbd> + <kbd>Tab</kbd> | Previous window |
+| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move around the grid |
+| <kbd>⌘</kbd> + <kbd>W</kbd> | Close the selected window |
+| <kbd>⌘</kbd> + <kbd>Q</kbd> | Quit the selected app |
+| <kbd>Return</kbd> / <kbd>Space</kbd> / release <kbd>⌘</kbd> | Switch to the selected window |
+| <kbd>Esc</kbd> | Dismiss without switching |
 
 ---
 
-### Multitouch Trackpad Gestures
-Directly connects to Apple's private `MultitouchSupport.framework` to read raw per-finger contact frames:
-- **3-Finger Spatial Swipe -> Window Switcher**:
-  - Swipe 3 fingers horizontally to trigger the window switcher overlay.
-  - Once active, swipe in any direction (**up, down, left, right, diagonally, or around**) to navigate across the card grid.
-  - Direction mapping follows natural spatial coordinates: swipe up moves to the row above, swipe down moves to the row below, swipe right moves right, swipe left moves left.
-  - Non-wrapping boundary clamping prevents overshooting and accidental loopback.
-  - Lift fingers to immediately activate the selected window.
-- **3-Finger Tap -> Native Middle Click**:
-  - Tap with 3 fingers anywhere on the trackpad to trigger a native Middle Click (`button: 2`).
-  - Perfect for opening links in background tabs, closing browser tabs, and panning in 3D/CAD or design software.
-- **Conflict Prevention & Palm Rejection**:
-  - Multi-layer palm rejection filters out palm heels, resting thumbs, and typing brushes using contact patch area (`size`), ellipse major axis, bottom edge resting margins, and corner exclusion zones.
-  - Spatial cluster validation ensures all 3 fingers are grouped tightly together, rejecting combinations of distant palm rests and scrolling fingers.
-  - Synchronous arrival detection ensures all 3 fingers landed together, preventing pre-existing resting contacts from triggering taps.
-  - Isolated from 4-finger system gestures (Mission Control / Space Switch).
+## Install
 
----
+**Requirements:** macOS 27 (the only version tested) and the Xcode Command Line Tools (`xcode-select --install`).
 
-### Low-Latency Keyboard Interception
-- **Cmd + Tab Override**: Intercepts <kbd>⌘ Cmd</kbd> + <kbd>Tab</kbd> and <kbd>⇧ Shift</kbd> + <kbd>⌘ Cmd</kbd> + <kbd>Tab</kbd> via low-level `CGEventTap` (`.cghidEventTap` / `.cgSessionEventTap`).
-- **Keyboard Shortcuts in Switcher**:
-  | Shortcut | Action |
-  | :--- | :--- |
-  | <kbd>⌘ Cmd</kbd> + <kbd>Tab</kbd> | Step forward to next window |
-  | <kbd>⇧ Shift</kbd> + <kbd>⌘ Cmd</kbd> + <kbd>Tab</kbd> | Step backward to previous window |
-  | <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Navigate window cards in 2D grid |
-  | <kbd>⌘ Cmd</kbd> + <kbd>W</kbd> | Close the selected window |
-  | <kbd>⌘ Cmd</kbd> + <kbd>Q</kbd> | Quit the selected application |
-  | <kbd>Return</kbd> / <kbd>Space</kbd> / Release <kbd>⌘</kbd> | Focus & switch to selected window |
-  | <kbd>Esc</kbd> | Dismiss switcher without switching |
-
----
-
-## Installation & Building
-
-### Prerequisites
-- macOS 13.0 (Ventura) or later (fully compatible with macOS 14 Sonoma & macOS 15 Sequoia).
-- Xcode Command Line Tools (`xcode-select --install`).
-
-### Build from Source
-
-1. Clone this repository:
-   ```bash
-   git clone https://github.com/bitaxura/MacOS-AltTab.git
-   cd MacOS-AltTab
-   ```
-
-2. Run the build script:
-   ```bash
-   ./build.sh
-   ```
-   The build script compiles the Swift sources and produces an ad-hoc signed app bundle at `build/TrackpadGestures.app`.
-
-3. Move the application to your `/Applications` folder:
-   ```bash
-   mv build/TrackpadGestures.app /Applications/
-   ```
-
-4. Launch the application:
-   ```bash
-   open /Applications/TrackpadGestures.app
-   ```
-
----
-
-## Required macOS Permissions
-
-To inspect window titles, intercept gestures, and manage focus, macOS requires granting two permissions in **System Settings -> Privacy & Security**:
-
-### 1. Accessibility (`AXIsProcessTrusted`)
-- **Why**: Needed to retrieve open window hierarchies, read window titles, simulate middle-click events, and focus/raise/close target windows.
-- **How to enable**:
-  1. Open **System Settings** -> **Privacy & Security** -> **Accessibility**.
-  2. Click the `+` button and add `TrackpadGestures.app` from `/Applications/` (or enable its toggle switch).
-
-### 2. Input Monitoring
-- **Why**: Needed for `CGEventTap` to intercept <kbd>⌘ Cmd</kbd> + <kbd>Tab</kbd> before the default Dock switcher, and read raw trackpad touch frames.
-- **How to enable**:
-  1. Open **System Settings** -> **Privacy & Security** -> **Input Monitoring**.
-  2. Add / enable `TrackpadGestures.app`.
-
-> **Note on App Updates**: If you rebuild the application and permissions stop functioning, remove `TrackpadGestures` from both Accessibility and Input Monitoring lists using the `-` button and re-add it.
-
----
-
-## Project Structure
-
-```
-TrackpadGestures/
-├── build.sh                  # Build & ad-hoc codesign script
-├── Info.plist                # App bundle metadata (LSUIElement = true)
-├── README.md                 # Project documentation
-└── Sources/
-    ├── main.swift            # App entry point, lifecycle & status bar item
-    ├── MultitouchBridge.h    # C header bridging Apple's MultitouchSupport.framework
-    ├── GestureEngine.swift   # Per-finger trackpad contact tracking & 2D gesture recognition
-    ├── SwitcherController.swift # Coordinator for switcher lifecycle & window actions
-    ├── SwitcherPanel.swift   # NSPanel UI, frosted glass HUD & interactive card views
-    ├── WindowEngine.swift    # Window discovery, filtering, title cleanup & MRU z-ordering
-    ├── KeyInterceptor.swift  # Low-level CGEventTap for keyboard shortcuts (Cmd+Tab, etc.)
-    ├── ActionPoster.swift    # Native CGEvent synthesis (middle click, keystrokes)
-    └── WindowPreview.swift   # Preview capture interface stub
+```bash
+git clone https://github.com/bitaxura/MacOS-AltTab.git
+cd MacOS-AltTab
+./build.sh
+mv build/TrackpadGestures.app /Applications/
+open /Applications/TrackpadGestures.app
 ```
 
 ---
 
-## Configuration & Tunables
+## Permissions
 
-You can customize behavior directly in the source files before running `./build.sh`:
+Grant these in **System Settings → Privacy & Security**:
 
-- **Swipe Sensitivity, Tap & Palm Rejection Thresholds** ([`GestureEngine.swift`](Sources/GestureEngine.swift)):
-  - `swipeActivationThreshold`: Trackpad distance to activate switcher (default: `0.035`).
-  - `tapMaxDrift`: Maximum finger drift allowed during a tap (default: `0.055`).
-  - `tapMinDuration`: Minimum contact duration for a tap to reject typing brushes (default: `0.05s`).
-  - `tapMaxDuration`: Max duration for a 3-finger touch to register as a middle-click tap (default: `0.40s`).
-  - `tapMaxClusterSpread`: Maximum allowed distance between any two fingers during a tap (default: `0.55`).
-  - `maxTouchLandingDelta`: Maximum landing time spread between the first and last finger (default: `0.10s`).
-  - `palmSizeThreshold`: Contact patch size threshold above which a touch is treated as a palm (default: `3.8`).
-  - `palmMajorAxisThreshold`: Ellipse major axis threshold above which a touch is treated as a palm (default: `36.0`).
-  - `palmBottomMargin`: Bottom margin ratio where resting palm/wrist touches are suppressed (default: `0.08`).
-  - `palmCornerMarginX` / `palmCornerMarginY`: Bottom corner margins for resting palm detection (`0.16` / `0.14`).
-  - `switchStepDistanceX`: Horizontal trackpad distance per card column (default: `0.075`).
-  - `switchStepDistanceY`: Vertical trackpad distance per card row (default: `0.085`).
-- **Debug Logging**:
-  - Run the app from terminal with `TPG_DEBUG=1 /Applications/TrackpadGestures.app/Contents/MacOS/TrackpadGestures` to see real-time multitouch frame logs.
+| Permission | Why | Required |
+| :--- | :--- | :--- |
+| **Accessibility** | Read window lists and titles, raise/close windows, send middle clicks | Yes |
+| **Input Monitoring** | Intercept <kbd>⌘</kbd> + <kbd>Tab</kbd> before the Dock, suppress scrolling, read trackpad contacts | Yes |
+| **Screen Recording** | Lets macOS provide titles for windows on other Spaces, which can otherwise appear as generic labels | Optional |
+
+If permissions stop working after a rebuild, remove `TrackpadGestures` from the lists with the `−` button and add it again. If you launch the app from Terminal, macOS may attribute these permissions to Terminal instead.
+
+---
+
+## Private APIs
+
+This app uses undocumented interfaces:
+
+- `MultitouchSupport.framework` for raw trackpad data
+- SkyLight / CGS functions for Spaces and window focus
+- `_AXUIElementGetWindow` and `_AXUIElementCreateWithRemoteToken` for finding windows on other Spaces
+
+These are not supported by Apple and can change or break in any macOS update.
+
+---
+
+## Configuration
+
+The main tunables are constants at the top of [`GestureEngine.swift`](Sources/GestureEngine.swift). Edit them and run `./build.sh` again.
+
+| Setting | Default | Effect |
+| :--- | :--- | :--- |
+| `swipeActivationThreshold` | `0.035` | Distance needed to open the switcher |
+| `switchStepDistanceX` / `Y` | `0.075` / `0.085` | Trackpad distance per card column / row |
+| `palmSizeThreshold` | `3.8` | Contact size treated as a palm |
+| `palmMajorAxisThreshold` | `36.0` | Ellipse axis treated as a palm |
+| `tapMaxDuration` | `0.40` s | Longest three-finger touch that counts as a tap |
+
+The file also holds the remaining tap and palm-margin settings (`tapMaxDrift`, `tapMinDuration`, `tapMaxClusterSpread`, `maxTouchLandingDelta`, `palmBottomMargin`, `palmCornerMarginX` / `Y`).
+
+### Debug logging
+
+```bash
+TPG_DEBUG=1 /Applications/TrackpadGestures.app/Contents/MacOS/TrackpadGestures
+```
+
+This logs multitouch frames and every window-scan decision (which windows were kept or dropped, and why), so it is very noisy. To keep only the scan decisions:
+
+```bash
+TPG_DEBUG=1 /Applications/TrackpadGestures.app/Contents/MacOS/TrackpadGestures 2>&1 | grep "TPG scan"
+```
 
 ---
 
 ## Troubleshooting
 
-- **Gestures conflict with macOS 3-finger gestures**:
-  - If you have macOS system gestures bound to 3 fingers (e.g. *Look up & data detectors* or *Mission Control*), go to **System Settings -> Trackpad -> More Gestures** and change system gestures to 4 fingers or disable 3-finger look up.
-- **Switcher does not appear on Cmd+Tab**:
-  - Ensure **Input Monitoring** permission is granted to `TrackpadGestures.app`.
-  - Check if another keyboard manager (e.g. Karabiner-Elements) is intercepting <kbd>Cmd</kbd> + <kbd>Tab</kbd> before event taps.
-- **Window titles are missing or generic**:
-  - Ensure **Accessibility** permission is enabled in System Settings.
+- **Switcher doesn't appear on ⌘ Tab:** check Input Monitoring, and check whether another keyboard tool (e.g. Karabiner-Elements) handles <kbd>⌘</kbd> + <kbd>Tab</kbd> first.
+- **Gestures clash with macOS:** if three-finger system gestures (Look up, Mission Control) are on, change them to four fingers or turn them off in **System Settings → Trackpad → More Gestures**.
+- **Window titles are missing or generic:** confirm Accessibility is enabled. For windows on other Spaces, optionally grant Screen Recording.
+- **A window is missing or unexpected:** run with `TPG_DEBUG=1` and look at the `TPG scan` lines for that window.
+
+---
+
+## Project structure
+
+```
+├── build.sh                  # Build script
+├── Info.plist                # App bundle metadata (LSUIElement = true)
+└── Sources/
+    ├── main.swift            # Entry point, menu bar item, permission check
+    ├── MultitouchBridge.h    # C header for MultitouchSupport.framework
+    ├── GestureEngine.swift   # Contact tracking, gestures, palm rejection, middle click
+    ├── SwitcherPanel.swift   # Switcher overlay, card grid, activation
+    ├── WindowEngine.swift    # Window discovery across Spaces, MRU order, titles
+    └── KeyInterceptor.swift  # CGEventTap for shortcuts and scroll suppression
+```
 
 ---
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE) (or open for personal modification). Feel free to fork, customize, and contribute!
+[MIT](LICENSE)
