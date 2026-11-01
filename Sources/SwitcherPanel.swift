@@ -118,6 +118,9 @@ final class SwitcherPanel: NSPanel {
         visualEffectView.wantsLayer = true
         visualEffectView.layer?.cornerRadius = 20
         visualEffectView.layer?.masksToBounds = true
+        // The blur behind a borderless window is drawn by the window server and is NOT clipped by the layer's
+        // cornerRadius, so the square corners show through. maskImage is the supported way to round it.
+        visualEffectView.maskImage = SwitcherPanel.roundedMask(radius: 20)
         visualEffectView.layer?.borderColor = NSColor(white: 1.0, alpha: 0.15).cgColor
         visualEffectView.layer?.borderWidth = 1.0
 
@@ -130,6 +133,18 @@ final class SwitcherPanel: NSPanel {
         contentView = visualEffectView
 
         WindowEngine.shared.onChange = { [weak self] items in self?.applyLiveUpdate(items) }
+    }
+
+    private static func roundedMask(radius: CGFloat) -> NSImage {
+        let side = radius * 2 + 1
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
     }
 
     var selectedItem: WindowItem? {
@@ -329,6 +344,7 @@ final class SwitcherPanel: NSPanel {
         visualEffectView.frame = NSRect(x: 0, y: 0, width: w, height: h)
         scrollView.frame = visualEffectView.bounds
         setFrame(NSRect(x: visible.midX - w / 2, y: visible.midY - h / 2, width: w, height: h), display: true)
+        invalidateShadow()   // the shadow is cached from the old shape otherwise
     }
 
     private func updateHighlightsAndScroll(scroll: Bool = true) {

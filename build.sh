@@ -14,6 +14,8 @@ export TMPDIR="$PWD/$BUILD_DIR/tmp"
 
 swiftc \
     -O \
+    -j $(sysctl -n hw.ncpu) \
+    -num-threads $(sysctl -n hw.ncpu) \
     -module-cache-path "$BUILD_DIR/ModuleCache" \
     -import-objc-header Sources/MultitouchBridge.h \
     -F /System/Library/PrivateFrameworks -framework MultitouchSupport \
@@ -25,7 +27,7 @@ swiftc \
     Sources/KeyInterceptor.swift \
     -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
-codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --force --deep --sign "Personal Dev Sign" "$APP_BUNDLE"
 
 echo ""
 echo "Built: $APP_BUNDLE"
