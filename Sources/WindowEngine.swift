@@ -97,6 +97,7 @@ private struct ScanContext {
     let fsSpaces: Set<Int>                  // IDs of native full-screen Spaces
     let displays: [CGRect]
     let order: [CGWindowID: Int]
+    let spaceLabels: [Int: String]          // Space ID -> "Space 3" / "Space 3 on Display 2"
 
     func inFullScreenSpace(_ wid: CGWindowID) -> Bool {
         (spaces[wid] ?? []).contains { fsSpaces.contains($0) }
@@ -365,6 +366,13 @@ final class WindowEngine {
             resultLock.lock(); perApp[i] = out; resultLock.unlock()
         }
         var items = perApp.flatMap { $0 }
+
+        // When a full-screen window's own title can't be read (other Space, no Screen Recording), fall back to
+        // the same app's frontmost readable window — for a browser playing a video that is the page/video title.
+        var borrowedTitle: [pid_t: String] = [:]
+        for it in items where it.axWindow != nil && it.title != it.appName {
+            if borrowedTitle[it.app.processIdentifier] == nil { borrowedTitle[it.app.processIdentifier] = it.title }
+        }
         var claimed = Set(items.compactMap { $0.cgWindowID != kCGNullWindowID ? $0.cgWindowID : nil })
 
         // 3. Windows on other Spaces / native full-screen Spaces.
@@ -372,7 +380,7 @@ final class WindowEngine {
         //    apps keep around are not), and then only if we can find a real AX window for it — or it is a
         //    display-sized window in a full-screen Space (games and players that expose no AX tree).
         // Remember real titles so the same window keeps its name when it is on another Space later.
-        for it in items where it.cgWindowID != kCGNullWindowID && it.axWindow != nil && it.title != it.appName {
+        for it in items where it.cgWindowID != kCGNullWindowID && it.axWindow != nil && it.title != it.appName && !it.title.hasPrefix("Full-screen window") {
             titleHints[it.cgWindowID] = it.title
         }
 
@@ -417,7 +425,7 @@ final class WindowEngine {
             for w in wins {
                 guard let ax = found[w.wid] else { continue }
                 guard !claimed.contains(w.wid),
-                      let item = makeItem(ax: ax, wid: w.wid, app: app, info: info, ctx: ctx, hint: titleHints[w.wid]) else {
+                      let item = makeItem(ax: ax, wid: w.wid, app: app, info: info, ctx: ctx, hint: titleHints[w.wid] ?? borrowedTitle[pid]) else {
                     debugLog("drop wid \(w.wid) [\(info.name)]: AX window rejected"); continue
                 }
                 claimed.insert(w.wid)
@@ -449,7 +457,7 @@ final class WindowEngine {
             }
             for (_, w) in fallbacks {
                 guard !claimed.contains(w.wid),
-                      let item = makeItem(ax: nil, wid: w.wid, app: app, info: info, ctx: ctx, hint: titleHints[w.wid]) else { continue }
+                      let item = makeItem(ax: nil, wid: w.wid, app: app, info: info, ctx: ctx, hint: titleHints[w.wid] ?? borrowedTitle[pid]) else { continue }
                 claimed.insert(w.wid)
                 items.append(item)
                 debugLog("keep wid \(w.wid) [\(info.name)] full-screen fallback: \(item.title)")
@@ -519,12 +527,13 @@ final class WindowEngine {
         }
 
         var fsSpaces = Set<Int>()
-        if let displays = CGSCopyManagedDisplaySpaces(cid) as? [[String: Any]] {
-            for d in displays {
-                for s in (d["Spaces"] as? [[String: Any]]) ?? [] where (s["type"] as? Int) == 4 {
-                    if let id = (s["id64"] as? NSNumber)?.intValue ?? (s["ManagedSpaceID"] as? NSNumber)?.intValue {
-                        fsSpaces.insert(id)
-                    }
+        var spaceLabels: [Int: String] = [:]
+        if let managed = CGSCopyManagedDisplaySpaces(cid) as? [[String: Any]] {
+            for (di, d) in managed.enumerated() {
+                for (si, sp) in ((d["Spaces"] as? [[String: Any]]) ?? []).enumerated() {
+                    guard let id = (sp["id64"] as? NSNumber)?.intValue ?? (sp["ManagedSpaceID"] as? NSNumber)?.intValue else { continue }
+                    spaceLabels[id] = managed.count > 1 ? "Space \(si + 1) on Display \(di + 1)" : "Space \(si + 1)"
+                    if (sp["type"] as? Int) == 4 { fsSpaces.insert(id) }
                 }
             }
         }
@@ -542,7 +551,8 @@ final class WindowEngine {
                            spaces: spaces,
                            fsSpaces: fsSpaces,
                            displays: displays,
-                           order: order)
+                           order: order,
+                           spaceLabels: spaceLabels)
     }
 
     // MARK: AX discovery for other Spaces
@@ -588,6 +598,7 @@ final class WindowEngine {
         var subrole = ""
         var minimized = false
         var title = ""
+        var titleIsGeneric = false
 
         if let ax = ax {
             setTimeout(ax, 0.25)
@@ -641,10 +652,15 @@ final class WindowEngine {
             if title.isEmpty, hasWid, let n = ctx.byWid[wid]?.name.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
                 title = n
             }
-            if title.isEmpty { title = info.name }
+            if title.isEmpty { title = info.name; titleIsGeneric = true }
         }
 
         if app.bundleIdentifier == "com.apple.finder" && (title == "Desktop" || title == "Desktop 1") { return nil }
+
+        // A full-screen window whose real title we can't read: say what it is instead of repeating the app name.
+        if titleIsGeneric, hasWid, let sid = (ctx.spaces[wid] ?? []).first(where: { ctx.fsSpaces.contains($0) }) {
+            title = "Full-screen window · " + (ctx.spaceLabels[sid] ?? "another Space")
+        }
 
         let parsed = parseTitleAndSubtitle(title, appName: info.name)
         var subtitle = parsed.1

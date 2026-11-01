@@ -7,6 +7,11 @@ import AppKit
 final class GestureEngine {
     static let shared = GestureEngine()
 
+    /// Multitouch devices we registered. Each one is retained once more than the framework retains it, and that
+    /// reference is never dropped. Reason: MultitouchSupport's worker thread releases its own reference when a device
+    /// stops; if ours was the only other reference, the device is torn down there, the framework calls MTDeviceStop
+    /// a second time, and it crashes in CFRelease(NULL) / CFMachPortGetPort. Leaking a few small objects per wake
+    /// is the price of not crashing.
     private var devices: [MTDeviceRef] = []
     private let debug = ProcessInfo.processInfo.environment["TPG_DEBUG"] != nil
     private var wakeObservers: [NSObjectProtocol] = []
@@ -76,12 +81,25 @@ final class GestureEngine {
     private func setupWakeObservers() {
         let center = NSWorkspace.shared.notificationCenter
         let o1 = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.restart()
+            self?.scheduleRestart()
         }
         let o2 = center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.restart()
+            self?.scheduleRestart()
         }
         wakeObservers = [o1, o2]
+    }
+
+    private var restartToken = 0
+
+    /// didWake and screensDidWake both fire, and the trackpad driver is not ready the instant they do.
+    /// Wait a moment and restart once.
+    private func scheduleRestart() {
+        restartToken &+= 1
+        let token = restartToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self = self, self.restartToken == token else { return }
+            self.restart()
+        }
     }
 
     func start() {
@@ -94,6 +112,8 @@ final class GestureEngine {
             let count = CFArrayGetCount(unmanagedList)
             for i in 0..<count {
                 if let ptr = CFArrayGetValueAtIndex(unmanagedList, i) {
+                    // Take our own reference and never give it back (see note on `devices`).
+                    _ = rawCFRetain(ptr)
                     let dev = UnsafeMutableRawPointer(mutating: ptr)
                     MTRegisterContactFrameCallback(dev, multitouchTrampoline)
                     MTDeviceStart(dev, 0)
@@ -118,8 +138,9 @@ final class GestureEngine {
     func stop() {
         for dev in devices {
             MTUnregisterContactFrameCallback(dev, multitouchTrampoline)
-            MTDeviceStop(dev)
+            if MTDeviceIsRunning(dev) { MTDeviceStop(dev) }
         }
+        // Devices are deliberately NOT released: they stay retained for the life of the process.
         devices.removeAll()
         resetSessionState()
     }
@@ -443,6 +464,9 @@ final class GestureEngine {
 }
 
 // MARK: - C trampoline
+@_silgen_name("CFRetain")
+private func rawCFRetain(_ cf: UnsafeRawPointer) -> UnsafeRawPointer?
+
 private func multitouchTrampoline(device: MTDeviceRef?, data: UnsafeMutablePointer<MTTouch>?, numFingers: Int32, timestamp: Double, frame: Int32) -> Int32 {
     GestureEngine.shared.handleMultitouchFrame(data: data, count: numFingers)
     return 0
