@@ -9,6 +9,7 @@ final class KeyInterceptor {
     private var runLoopSource: CFRunLoopSource?
     private var eventTapThread: Thread?
     private var commandDown = false
+    private let debug = ProcessInfo.processInfo.environment["TPG_DEBUG"] != nil
 
     private let stateLock = NSLock()
     private var _isPanelActive: Bool = false
@@ -60,15 +61,16 @@ final class KeyInterceptor {
 
     fileprivate func handleCallback(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if debug { NSLog("TPG key: event tap was disabled by the system (%@), re-enabling", type == .tapDisabledByTimeout ? "timeout" : "user input") }
             if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
 
         if type == .scrollWheel {
             if GestureEngine.shared.shouldSuppressScroll {
                 return nil
             }
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
 
         let code = event.getIntegerValueField(.keyboardEventKeycode)
@@ -89,6 +91,7 @@ final class KeyInterceptor {
         case .keyDown:
             // Intercept Cmd+Tab (KeyCode 48)
             if cmd && code == 48 {
+                if debug { NSLog("TPG key: Cmd+Tab seen by the event tap") }
                 isPanelActive = true
                 let dir = flags.contains(.maskShift) ? -1 : 1
                 DispatchQueue.main.async {
@@ -118,7 +121,7 @@ final class KeyInterceptor {
                     isPanelActive = false
                     DispatchQueue.main.async { SwitcherPanel.shared.commit() }
                 default:
-                    return Unmanaged.passRetained(event)
+                    return Unmanaged.passUnretained(event)
                 }
                 return nil
             }
@@ -135,10 +138,11 @@ final class KeyInterceptor {
         default:
             break
         }
-        return Unmanaged.passRetained(event)
+        return Unmanaged.passUnretained(event)
     }
 }
 
 private func keyCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
-    KeyInterceptor.shared.handleCallback(type: type, event: event)
+    // This thread never returns from CFRunLoopRun, so drain temporaries per event.
+    autoreleasepool { KeyInterceptor.shared.handleCallback(type: type, event: event) }
 }

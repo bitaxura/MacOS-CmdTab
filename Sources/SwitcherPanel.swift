@@ -280,8 +280,9 @@ final class SwitcherPanel: NSPanel {
     func commit() {
         GestureEngine.shared.resetSessionState()
         guard let item = selectedItem else { dismiss(); return }
+        let previousApp = NSWorkspace.shared.frontmostApplication
         dismiss()
-        activateWindow(item)
+        activateWindow(item, previousApp: previousApp)
     }
 
     func dismiss() {
@@ -399,12 +400,23 @@ final class SwitcherPanel: NSPanel {
         }
     }
 
-    private func activateWindow(_ item: WindowItem) {
+    private func activateWindow(_ item: WindowItem, previousApp: NSRunningApplication? = nil) {
         WindowEngine.shared.promoteToMRUFront(item)
         activationToken &+= 1
         let token = activationToken
 
+        // Give a game that has captured the display time to release it before activating anything.
+        if let prev = previousApp, prev.processIdentifier != item.app.processIdentifier,
+           WindowEngine.shared.releaseDisplayCapture(heldBy: prev.processIdentifier) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self = self, self.activationToken == token else { return }
+                self.activateWindow(item, previousApp: nil)
+            }
+            return
+        }
+
         if item.app.isHidden { item.app.unhide() }
+        if let parent = item.parentApp, parent.isHidden { parent.unhide() }
 
         if let win = item.axWindow {
             AXUIElementSetMessagingTimeout(win, 0.25)
@@ -416,14 +428,77 @@ final class SwitcherPanel: NSPanel {
 
         focus(item)
 
-        // Space switches animate; re-assert focus as they land, but never after a newer activation.
-        for delay in [0.08, 0.25] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        let targetPids = Set([item.app.processIdentifier, item.parentApp?.processIdentifier].compactMap { $0 })
+        let targetPid = item.parentApp?.processIdentifier ?? item.app.processIdentifier
+
+        scheduleEscalationCheck(
+            rung: 1,
+            after: 0.06,
+            item: item,
+            targetPids: targetPids,
+            targetPid: targetPid,
+            previousApp: previousApp,
+            token: token
+        )
+
+        WindowEngine.shared.debugCheckFront(expectedPid: targetPid, after: 0.45)
+        WindowEngine.shared.requestRefresh(after: 0.5)
+    }
+
+    private func scheduleEscalationCheck(
+        rung: Int,
+        after delay: TimeInterval,
+        item: WindowItem,
+        targetPids: Set<pid_t>,
+        targetPid: pid_t,
+        previousApp: NSRunningApplication?,
+        token: Int
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, self.activationToken == token else { return }
+
+            let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let frontOk = frontPid.map { targetPids.contains($0) } ?? false
+            let holderPid = WindowEngine.shared.displayHolderPid(excluding: targetPids)
+
+            if frontOk && holderPid == nil {
+                // Normal Space animation or clean focus landing: re-assert once without escalating.
+                self.focus(item)
+                return
+            }
+
+            if rung == 1 {
+                WindowEngine.shared.debugDump("before-rung1")
+            }
+
+            let note = WindowEngine.shared.activateFallback(
+                rung: rung,
+                pid: targetPid,
+                wid: item.cgWindowID,
+                previous: previousApp,
+                holderPid: holderPid,
+                frontOk: frontOk
+            ) { [weak self] in
                 guard let self = self, self.activationToken == token else { return }
                 self.focus(item)
             }
+            WindowEngine.shared.debugNote("rung \(rung) (frontOk=\(frontOk), front=\(frontPid ?? -1), holder=\(holderPid ?? -1)) -> \(note)")
+            self.focus(item)
+
+            if rung < 3 {
+                self.scheduleEscalationCheck(
+                    rung: rung + 1,
+                    after: 0.14,
+                    item: item,
+                    targetPids: targetPids,
+                    targetPid: targetPid,
+                    previousApp: previousApp,
+                    token: token
+                )
+            } else if !frontOk {
+                WindowEngine.shared.debugDump("after-rung3-failed")
+            }
         }
-        WindowEngine.shared.requestRefresh(after: 0.4)
     }
 
     private func focus(_ item: WindowItem) {

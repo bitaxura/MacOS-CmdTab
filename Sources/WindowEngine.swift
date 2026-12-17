@@ -13,6 +13,9 @@ private func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUI
 @_silgen_name("GetProcessForPID")
 private func GetProcessForPID(_ pid: pid_t, _ psn: UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
 
+@_silgen_name("SetFrontProcessWithOptions")
+private func SetFrontProcessWithOptions(_ psn: UnsafePointer<ProcessSerialNumber>, _ options: UInt32) -> OSStatus
+
 @_silgen_name("CGSMainConnectionID")
 private func CGSMainConnectionID() -> Int32
 
@@ -88,7 +91,16 @@ private struct CGWin {
 }
 
 /// One consistent snapshot of what WindowServer knows, taken once per scan.
+/// What WindowServer says about a window, with no filtering at all (any layer, any alpha, any size).
+private struct RawWin {
+    let layer: Int
+    let alpha: Double
+    let isOnscreen: Bool
+    let bounds: CGRect
+}
+
 private struct ScanContext {
+    let raw: [CGWindowID: RawWin]
     let candidates: [CGWin]                 // layer-0, visible-alpha, sane-size windows, front-to-back
     let byWid: [CGWindowID: CGWin]
     let onScreen: Set<CGWindowID>           // on a currently visible Space
@@ -135,8 +147,9 @@ final class WindowEngine {
     private var lastScanEnd: CFTimeInterval = 0
     private var mruGeneration = 0
     private var lastSeen: [CGWindowID: CFTimeInterval] = [:]   // guarded by lock
+    private var hiddenByUs = Set<pid_t>()                       // apps the fallback ladder hid; keep their windows listed (guarded by lock)
 
-    private let scanQueue = DispatchQueue(label: "TrackpadGestures.WindowEngine.scan", qos: .userInitiated)
+    private let scanQueue = DispatchQueue(label: "TrackpadGestures.WindowEngine.scan", qos: .userInitiated, autoreleaseFrequency: .workItem)
 
     // Only touched on scanQueue
     private var axByWid: [CGWindowID: AXUIElement] = [:]
@@ -241,10 +254,17 @@ final class WindowEngine {
     func activateWindowServer(pid: pid_t, wid: CGWindowID) {
         guard wid != kCGNullWindowID else { return }
         var psn = ProcessSerialNumber()
-        guard GetProcessForPID(pid, &psn) == 0 else { return }
+        let psnErr = GetProcessForPID(pid, &psn)
+        guard psnErr == 0 else {
+            debugNote("GetProcessForPID(\(pid)) failed: \(psnErr)")
+            return
+        }
 
         // 0x200 = kCPSUserGenerated
-        _ = _slpsSetFrontProcessWithOptions?(&psn, wid, 0x200)
+        let slpsErr = _slpsSetFrontProcessWithOptions?(&psn, wid, 0x200)
+        if let err = slpsErr, err != .success {
+            debugNote("_SLPSSetFrontProcessWithOptions(pid=\(pid), wid=\(wid), 0x200) -> \(err.rawValue)")
+        }
 
         var bytes = [UInt8](repeating: 0, count: 0xf8)
         bytes[0x04] = 0xf8
@@ -255,9 +275,180 @@ final class WindowEngine {
         for i in 0x20..<0x30 { bytes[i] = 0xff }
 
         bytes[0x08] = 0x01   // focus
-        _ = _slpsPostEventRecordTo?(&psn, bytes)
+        let e1 = _slpsPostEventRecordTo?(&psn, bytes)
         bytes[0x08] = 0x02   // active
-        _ = _slpsPostEventRecordTo?(&psn, bytes)
+        let e2 = _slpsPostEventRecordTo?(&psn, bytes)
+        if debug && ((e1 != nil && e1 != .success) || (e2 != nil && e2 != .success)) {
+            debugNote("SLPSPostEventRecordTo(pid=\(pid), wid=\(wid)) -> (\(e1?.rawValue ?? -1), \(e2?.rawValue ?? -1))")
+        }
+    }
+
+    private func activeDisplayBounds() -> [CGRect] {
+        var n: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &n)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
+        CGGetActiveDisplayList(n, &ids, &n)
+        return ids.prefix(Int(n)).map { CGDisplayBounds($0) }
+    }
+
+    private func firstDisplayHolderPid(matching predicate: (pid_t) -> Bool) -> pid_t? {
+        let displays = activeDisplayBounds()
+        let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+        for w in list {
+            guard let rawPid = w[kCGWindowOwnerPID as String] as? Int else { continue }
+            let pid = pid_t(rawPid)
+            guard predicate(pid),
+                  ((w[kCGWindowLayer as String] as? Int) ?? 0) > 0,
+                  ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0.1,
+                  let bd = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
+            if displays.contains(where: { d in
+                let i = d.intersection(r)
+                return !i.isNull && i.width * i.height >= 0.9 * d.width * d.height
+            }) {
+                return pid
+            }
+        }
+        return nil
+    }
+
+    /// True if `pid` owns an on-screen window above layer 0 that covers a whole display (a game holding the screen).
+    func appHoldsDisplay(_ pid: pid_t) -> Bool {
+        firstDisplayHolderPid { $0 == pid } != nil
+    }
+
+    /// Returns the PID of any process (not in `excludedPids`) currently holding an on-screen
+    /// layer > 0 window covering >= 90% of a display (e.g., a Wine/CrossOver/SDL fullscreen game).
+    func displayHolderPid(excluding excludedPids: Set<pid_t>) -> pid_t? {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        return firstDisplayHolderPid { pid in
+            guard pid != selfPid, !excludedPids.contains(pid) else { return false }
+            if let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+               WindowEngine.excludedBundleIDs.contains(bid) || bid == Bundle.main.bundleIdentifier {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Wine captures the display for exclusive full screen, and nothing else can come forward until it lets go.
+    /// Its own Cmd+Tab handler does that, but our event tap swallows the real keystroke, so send it one directly.
+    func releaseDisplayCapture(heldBy pid: pid_t) -> Bool {
+        let shield = Int(CGShieldingWindowLevel())
+        let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
+        let captured = list.contains { w in
+            (w[kCGWindowOwnerPID as String] as? Int) == Int(pid) && ((w[kCGWindowLayer as String] as? Int) ?? 0) >= shield
+        }
+        guard captured else { return false }
+        let source = CGEventSource(stateID: .hidSystemState)
+        for isDown in [true, false] {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: 48, keyDown: isDown)
+            event?.flags = .maskCommand
+            event?.postToPid(pid)
+        }
+        debugNote("display captured by pid \(pid), forwarded Cmd+Tab to it")
+        // Wine releases the display by hiding itself. Keep its window listed so we can switch back to it.
+        // Recorded after a delay: a scan that runs before the app is hidden would discard the entry.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self, NSRunningApplication(processIdentifier: pid)?.isHidden == true else { return }
+            self.lock.lock()
+            self.mruGeneration += 1
+            self.hiddenByUs.insert(pid)
+            self.lock.unlock()
+            self.debugNote("keeping hidden pid \(pid) in the switcher")
+            self.requestRefresh()
+        }
+        return true
+    }
+
+    /// Escalation ladder for when plain activation did not land or a layer > 0 game still covers the target.
+    /// Rung 1 uses LaunchServices (`NSWorkspace.openApplication`, matching Dock/Spotlight authority), rung 2 tries
+    /// cooperative activation yield + Process Manager, and rung 3 hides a layer > 0 display blocker only after the
+    /// target app has actually become frontmost (hiding the still-frontmost fullscreen app blanks the screen).
+    func activateFallback(
+        rung: Int,
+        pid: pid_t,
+        wid: CGWindowID,
+        previous: NSRunningApplication?,
+        holderPid: pid_t? = nil,
+        frontOk: Bool = false,
+        onActivated: (() -> Void)? = nil
+    ) -> String {
+        var psn = ProcessSerialNumber()
+        let psnErr = GetProcessForPID(pid, &psn)
+        switch rung {
+        case 1:
+            var parts: [String] = []
+            if let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                config.addsToRecentItems = false
+                config.promptsUserIfNeeded = false
+                config.createsNewApplicationInstance = false
+                NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] _, error in
+                    if let error = error {
+                        self?.debugNote("rung 1 openApplication error: \(error.localizedDescription)")
+                    } else {
+                        DispatchQueue.main.async { onActivated?() }
+                    }
+                }
+                parts.append("openApplication(\(url.lastPathComponent))")
+            }
+            if psnErr == 0 {
+                let err = _slpsSetFrontProcessWithOptions?(&psn, kCGNullWindowID, 0x100)
+                parts.append("SkyLight(0x100)=\(err?.rawValue ?? -1)")
+            }
+            return parts.isEmpty ? "no bundleURL or PSN" : parts.joined(separator: " + ")
+        case 2:
+            var parts: [String] = []
+            if #available(macOS 14.0, *), let app = NSRunningApplication(processIdentifier: pid) {
+                // Activation is asynchronous: we can only yield it once we actually have it.
+                NSApplication.shared.activate(ignoringOtherApps: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    let weAreActive = NSApplication.shared.isActive
+                    NSApplication.shared.yieldActivation(to: app)
+                    let ok = app.activate(from: NSRunningApplication.current, options: [])
+                    self?.debugNote("rung 2 deferred: selfActive=\(weAreActive) yield+activate=\(ok)")
+                    onActivated?()
+                }
+                parts.append("activate self, then yield")
+            }
+            if psnErr == 0 {
+                let sfpErr = SetFrontProcessWithOptions(&psn, 0)
+                parts.append("SetFrontProcess(0)=\(sfpErr)")
+            }
+            return parts.isEmpty ? "no target or PSN" : parts.joined(separator: " + ")
+        default:
+            guard frontOk else {
+                return "skipped hide (target pid \(pid) is not frontmost)"
+            }
+            // Hide whichever process is actually holding the layer > 0 display window (and `previous` if it also holds one).
+            var toHide: [NSRunningApplication] = []
+            if let hPid = holderPid, let hApp = NSRunningApplication(processIdentifier: hPid) {
+                toHide.append(hApp)
+            }
+            if let prev = previous,
+               !toHide.contains(where: { $0.processIdentifier == prev.processIdentifier }),
+               appHoldsDisplay(prev.processIdentifier) {
+                toHide.append(prev)
+            }
+            guard !toHide.isEmpty else { return "skipped hide (no app holds the display)" }
+
+            lock.lock()
+            mruGeneration += 1
+            for app in toHide { hiddenByUs.insert(app.processIdentifier) }
+            lock.unlock()
+
+            let results = toHide.map { "\($0.localizedName ?? "pid \($0.processIdentifier)"):\($0.hide())" }
+            if psnErr == 0 {
+                _ = _slpsSetFrontProcessWithOptions?(&psn, wid, 0x200)
+            }
+            return "hid [\(results.joined(separator: ", "))], then SkyLight again"
+        }
+    }
+
+    func debugNote(_ msg: @autoclosure () -> String) {
+        if debug { NSLog("TPG activation: %@", msg()) }
     }
 
     // MARK: Scan driver (scanQueue)
@@ -271,6 +462,7 @@ final class WindowEngine {
         lock.lock()
         for it in result.items where it.cgWindowID != kCGNullWindowID { lastSeen[it.cgWindowID] = now }
         lastSeen = lastSeen.filter { now - $0.value < 60 }
+        hiddenByUs = hiddenByUs.filter { NSRunningApplication(processIdentifier: $0)?.isHidden == true }
 
         // Order memory: a window that vanished only moments ago (Space transitions make windows flicker
         // out of WindowServer's lists) keeps its MRU rank instead of being re-added at the end.
@@ -384,17 +576,31 @@ final class WindowEngine {
             titleHints[it.cgWindowID] = it.title
         }
 
+        lock.lock()
+        let hiddenSnapshot = hiddenByUs
+        lock.unlock()
+
         var missing: [pid_t: [CGWin]] = [:]
         for w in ctx.candidates where !claimed.contains(w.wid) {
             guard let app = appByPid[w.pid] else { debugLog("drop wid \(w.wid) [\(procName(w.pid))]: owner is not a target app"); continue }
-            guard !app.isHidden else { debugLog("drop wid \(w.wid) [\(procName(w.pid))]: app hidden"); continue }
-            guard !(ctx.spaces[w.wid] ?? []).isEmpty else { debugLog("drop wid \(w.wid) [\(procName(w.pid))]: not in any Space"); continue }
+            let keptHiddenGame = hiddenSnapshot.contains(w.pid) && app.isHidden
+            guard !app.isHidden || hiddenSnapshot.contains(w.pid) else { debugLog("drop wid \(w.wid) [\(procName(w.pid))]: app hidden"); continue }
+            guard !(ctx.spaces[w.wid] ?? []).isEmpty || (keptHiddenGame && ctx.coversDisplay(w.bounds)) else { debugLog("drop wid \(w.wid) [\(procName(w.pid))]: not in any Space"); continue }
             missing[w.pid, default: []].append(w)
         }
 
         func fsKey(_ pid: pid_t, _ wid: CGWindowID) -> String? {
             guard let sid = (ctx.spaces[wid] ?? []).first(where: { ctx.fsSpaces.contains($0) }) else { return nil }
             return "\(pid)-\(sid)"
+        }
+        // Translation layers (Wine/CrossOver, GPTK) draw "full screen" as a display-sized window on the current
+        // Space rather than a native full-screen Space. Accept that for regular apps with no AX-backed window yet.
+        func coverKey(_ pid: pid_t, _ w: CGWin) -> String? {
+            let keptHiddenGame = hiddenSnapshot.contains(pid) && appByPid[pid]?.isHidden == true
+            guard ctx.onScreen.contains(w.wid) || keptHiddenGame,
+                  let app = appByPid[pid], app.activationPolicy == .regular,
+                  !items.contains(where: { $0.app.processIdentifier == pid && $0.axWindow != nil }) else { return nil }
+            return "\(pid)-display"
         }
         // (pid, full-screen Space) pairs that already have a real AX-backed window
         var axBackedFS = Set<String>()
@@ -437,7 +643,7 @@ final class WindowEngine {
             // Pass 2: AX-less windows — only display-sized windows in a full-screen Space, one per (app, Space)
             var eligible: [String: [CGWin]] = [:]
             for w in wins where found[w.wid] == nil {
-                guard let key = fsKey(pid, w.wid), ctx.coversDisplay(w.bounds) else {
+                guard ctx.coversDisplay(w.bounds), let key = fsKey(pid, w.wid) ?? coverKey(pid, w) else {
                     debugLog("drop wid \(w.wid) [\(info.name)]: no AX element and not a full-screen display-sized window")
                     continue
                 }
@@ -500,21 +706,59 @@ final class WindowEngine {
         let onList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
         let allList = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
 
+        var displayCount: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &displayCount)
+        var displayIDs = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        CGGetActiveDisplayList(displayCount, &displayIDs, &displayCount)
+        let displays = displayIDs.prefix(Int(displayCount)).map { CGDisplayBounds($0) }
+
+        func coversAnyDisplay(_ r: CGRect) -> Bool {
+            displays.contains { d in
+                let i = d.intersection(r)
+                return !i.isNull && i.width * i.height >= 0.9 * d.width * d.height
+            }
+        }
+
         func parse(_ info: [String: Any]) -> CGWin? {
-            guard (info[kCGWindowLayer as String] as? Int) == 0,
-                  let num = info[kCGWindowNumber as String] as? Int,
+            guard let num = info[kCGWindowNumber as String] as? Int,
                   let pidNum = info[kCGWindowOwnerPID as String] as? Int else { return nil }
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
             let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
             guard alpha > 0.1,
                   let bd = info[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bd as CFDictionary),
                   rect.width >= 50, rect.height >= 50 else { return nil }
+            // Normal windows live on layer 0. Games under Wine / CrossOver / GPTK promote their "full screen"
+            // window above the menu bar (or to the shielding level), so it reports layer > 0 and used to be
+            // dropped here. Accept those only when they are opaque and cover a whole display, which keeps
+            // menus, tooltips, HUDs and dimmer overlays out.
+            if layer != 0 {
+                guard layer > 0, alpha >= 0.95, coversAnyDisplay(rect) else {
+                    if debug, rect.width >= 200, rect.height >= 200,
+                       NSRunningApplication(processIdentifier: pid_t(pidNum))?.activationPolicy == .regular {
+                        debugLog("skip wid \(num) pid \(pidNum): layer \(layer), alpha \(alpha), bounds \(NSStringFromRect(rect)) (high layer and not display-sized/opaque)")
+                    }
+                    return nil
+                }
+            }
             return CGWin(wid: CGWindowID(num), pid: pid_t(pidNum), bounds: rect,
                          name: (info[kCGWindowName as String] as? String) ?? "")
         }
 
         let onWins = onList.compactMap(parse)
         let candidates = allList.compactMap(parse)
+
+        // Unfiltered table, used to confirm windows that the Accessibility API already vouches for.
+        var raw: [CGWindowID: RawWin] = [:]
+        for info in allList {
+            guard let num = info[kCGWindowNumber as String] as? Int,
+                  let bd = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
+            raw[CGWindowID(num)] = RawWin(layer: info[kCGWindowLayer as String] as? Int ?? 0,
+                                          alpha: info[kCGWindowAlpha as String] as? Double ?? 1.0,
+                                          isOnscreen: (info[kCGWindowIsOnscreen as String] as? Bool) ?? false,
+                                          bounds: rect)
+        }
 
         var byWid: [CGWindowID: CGWin] = [:]
         var order: [CGWindowID: Int] = [:]
@@ -538,13 +782,8 @@ final class WindowEngine {
             }
         }
 
-        var count: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &count)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetActiveDisplayList(count, &ids, &count)
-        let displays = ids.prefix(Int(count)).map { CGDisplayBounds($0) }
-
-        return ScanContext(candidates: candidates,
+        return ScanContext(raw: raw,
+                           candidates: candidates,
                            byWid: byWid,
                            onScreen: Set(onWins.map { $0.wid }),
                            onScreenPids: Set(onWins.map { $0.pid }),
@@ -553,6 +792,51 @@ final class WindowEngine {
                            displays: displays,
                            order: order,
                            spaceLabels: spaceLabels)
+    }
+
+    // MARK: Debug
+
+    /// TPG_DEBUG only: everything WindowServer reports for big windows (all layers) plus display state.
+    /// Launch with `TPG_DEBUG=1 ./TrackpadGestures` from Terminal and send me the output when a game goes missing.
+    func debugDump(_ tag: String) {
+        guard debug else { return }
+        scanQueue.async {
+            NSLog("TPG dump [%@] frontmost=%@", tag, NSWorkspace.shared.frontmostApplication?.localizedName ?? "none")
+            var n: UInt32 = 0
+            CGGetActiveDisplayList(0, nil, &n)
+            var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
+            CGGetActiveDisplayList(n, &ids, &n)
+            for id in ids.prefix(Int(n)) {
+                let m = CGDisplayCopyDisplayMode(id)
+                NSLog("TPG dump display %u bounds=%@ mode=%dx%d shieldingLevel=%d", id, NSStringFromRect(CGDisplayBounds(id)),
+                      Int32(m?.width ?? 0), Int32(m?.height ?? 0), Int32(truncatingIfNeeded: CGShieldingWindowLevel()))
+            }
+            let list = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+            for w in list {
+                guard let bd = w[kCGWindowBounds as String] as? NSDictionary,
+                      let r = CGRect(dictionaryRepresentation: bd as CFDictionary), r.width >= 200, r.height >= 200 else { continue }
+                let pid = (w[kCGWindowOwnerPID as String] as? Int) ?? 0
+                let wid = (w[kCGWindowNumber as String] as? Int) ?? 0
+                let spaces = (CGSCopySpacesForWindows(CGSMainConnectionID(), 0x7, [NSNumber(value: wid)] as CFArray) as? [NSNumber])?.map { $0.intValue } ?? []
+                let app = NSRunningApplication(processIdentifier: pid_t(pid))
+                NSLog("TPG dump win %d pid=%d [%@ policy=%d] layer=%d alpha=%.2f onscreen=%d bounds=%@ spaces=%@",
+                      wid, pid, app?.localizedName ?? (w[kCGWindowOwnerName as String] as? String ?? "?"),
+                      Int32(app?.activationPolicy.rawValue ?? -1), (w[kCGWindowLayer as String] as? Int) ?? -1,
+                      (w[kCGWindowAlpha as String] as? Double) ?? -1, ((w[kCGWindowIsOnscreen as String] as? Bool) ?? false) ? 1 : 0,
+                      NSStringFromRect(r), spaces.description)
+            }
+        }
+    }
+
+    /// TPG_DEBUG only: did the activation actually land?
+    func debugCheckFront(expectedPid: pid_t, after delay: TimeInterval) {
+        guard debug else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            let f = NSWorkspace.shared.frontmostApplication
+            NSLog("TPG activation: wanted pid %d (%@), frontmost is pid %d (%@)", expectedPid,
+                  NSRunningApplication(processIdentifier: expectedPid)?.localizedName ?? "?",
+                  f?.processIdentifier ?? -1, f?.localizedName ?? "none")
+        }
     }
 
     // MARK: AX discovery for other Spaces
@@ -621,7 +905,9 @@ final class WindowEngine {
                 let probeTitle: String = (axAttr(ax, kAXTitleAttribute as CFString) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let sz = axSize(ax) ?? .zero
                 let looksReal = hasChrome || (!probeTitle.isEmpty && sz.width >= 300 && sz.height >= 200)
-                if !okSubrole || !looksReal {
+                // A borderless display-sized window (a game under Wine/GPTK) has no chrome and often no subrole.
+                let coversScreen = hasWid && (ctx.byWid[wid].map { ctx.coversDisplay($0.bounds) } ?? false)
+                if !coversScreen && (!okSubrole || !looksReal) {
                     debugLog("drop wid \(wid) [\(info.name)]: helper-owned window looks like a popup (subrole=\(subrole.isEmpty ? "none" : subrole), buttons=\(hasChrome), title=\"\(probeTitle)\", size=\(Int(sz.width))x\(Int(sz.height)))")
                     return nil
                 }
@@ -631,14 +917,41 @@ final class WindowEngine {
         }
 
         // Visible, minimized, or assigned to a Space — otherwise it's a closed/ordered-out leftover.
-        let onScreen = hasWid ? ctx.onScreen.contains(wid) : ctx.onScreenPids.contains(app.processIdentifier)
+        // The layer/size filter in buildContext can reject a real window (a game that moves between layers or
+        // shrinks when it loses focus). When the Accessibility API vouches for the window, accept WindowServer's own
+        // "on screen" flag as long as the window is a layer-0 window or a big one (not a small floating palette).
+        var rawVisible = false
+        if hasWid, ax != nil, let r = ctx.raw[wid], r.isOnscreen, r.alpha > 0.1, subrole != "AXFloatingWindow" {
+            let areaFraction = ctx.displays.map { d -> CGFloat in
+                let i = d.intersection(r.bounds)
+                return i.isNull ? 0 : (i.width * i.height) / max(1, d.width * d.height)
+            }.max() ?? 0
+            rawVisible = r.layer == 0 || areaFraction >= 0.4
+        }
+        let onScreen = hasWid ? (ctx.onScreen.contains(wid) || rawVisible) : ctx.onScreenPids.contains(app.processIdentifier)
         if !onScreen && !minimized {
-            if app.isHidden || !hasWid || (ctx.spaces[wid] ?? []).isEmpty { return nil }
+            lock.lock(); let weHidIt = hiddenByUs.contains(app.processIdentifier); lock.unlock()
+            if weHidIt && app.isHidden && hasWid { /* hidden by the fallback ladder: still a real window, keep it listed */ }
+            else {
+                // Spaces were only computed for candidate windows; look this one up directly.
+                var spacesOfWindow = ctx.spaces[wid] ?? []
+                if spacesOfWindow.isEmpty, hasWid {
+                    spacesOfWindow = (CGSCopySpacesForWindows(CGSMainConnectionID(), 0x7, [NSNumber(value: wid)] as CFArray) as? [NSNumber])?.map { $0.intValue } ?? []
+                }
+                if app.isHidden || !hasWid || spacesOfWindow.isEmpty {
+                    if app.activationPolicy == .regular {
+                        let r = ctx.raw[wid]
+                        debugLog("drop wid \(wid) [\(info.name)]: AX window is not visible (hidden=\(app.isHidden), minimized=\(minimized), spaces=\(spacesOfWindow), layer=\(r.map { String($0.layer) } ?? "?"), alpha=\(r.map { String($0.alpha) } ?? "?"), onscreen=\(r.map { String($0.isOnscreen) } ?? "?"), bounds=\(r.map { NSStringFromRect($0.bounds) } ?? "?"))")
+                    }
+                    return nil
+                }
+            }
         }
 
         if title.isEmpty {
             if let ax = ax {
-                if subrole == "AXUnknown" { return nil }
+                let coversScreen = hasWid && (ctx.byWid[wid].map { ctx.coversDisplay($0.bounds) } ?? false)
+                if subrole == "AXUnknown" && !coversScreen { return nil }
                 let doc: String = axAttr(ax, kAXDocumentAttribute as CFString) ?? ""
                 let desc: String = axAttr(ax, kAXDescriptionAttribute as CFString) ?? ""
                 if !doc.isEmpty {
